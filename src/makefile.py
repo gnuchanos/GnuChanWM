@@ -46,7 +46,7 @@ SESSION_FILE = SESSION_DIR / "gnuchanwm.desktop"
 
 # The settings config, installed into the user's own config directory only
 # when neither a current .conf nor a legacy .py config already exists.
-CONFIG_SOURCE = ROOT / "GnuChanWM_config" / "GnuChanWM.conf"
+CONFIG_SOURCE = ROOT / "config" / "config.conf"
 CONFIG_DIR_NAME = "GnuChanWM"
 CONFIG_FILE_NAME = "GnuChanWM.conf"
 
@@ -489,7 +489,7 @@ def build() -> Path:
 def session_entry() -> str:
     return "\n".join([
         "[Desktop Entry]",
-        "Name=GnuChanWM",
+        "Name=GnuChan WM",
         "Comment=GnuchanOS window manager",
         f"Exec={BIN_DIR / PROGRAM}",
         f"TryExec={BIN_DIR / PROGRAM}",

@@ -218,6 +218,65 @@ static void apply_touchpad_settings(WmCore *core, int tap_to_click,
                     "the compositor's; libinput exposes no property for them\n");
 }
 
+/* --- a middle click sent to the focused window ---------------------------- */
+
+/* Send a synthetic middle click to the window that has the focus.
+ *
+ * This is the one pointer action a manager can carry out faithfully: the
+ * program knows what a middle click means — paste the primary selection, open
+ * a link in a new tab — and all the manager has to do is deliver the press to
+ * the right window even when the pointer is somewhere else. A real middle
+ * click over a window is already the program's and never reaches here; this is
+ * for the button configured as "paste" being pressed on the desktop or on a
+ * frame, where there is no program to deliver it to.
+ *
+ * The event is synthetic and carries CurrentTime: a program that stamps the
+ * paste with the event time must not be handed a time earlier than the
+ * selection it is pasting. */
+void wm_input_paste(WmCore *core) {
+    if (!core || core->focused == None || core->focused == core->root) {
+        return;
+    }
+
+    XWindowAttributes attributes;
+    if (!XGetWindowAttributes(core->display, core->focused, &attributes) ||
+        attributes.map_state != IsViewable) {
+        return;
+    }
+
+    int x = attributes.width > 1 ? attributes.width / 2 : 0;
+    int y = attributes.height > 1 ? attributes.height / 2 : 0;
+    int root_x = 0;
+    int root_y = 0;
+    Window child = None;
+    XTranslateCoordinates(core->display, core->focused, core->root,
+                          x, y, &root_x, &root_y, &child);
+
+    XButtonEvent press;
+    memset(&press, 0, sizeof(press));
+    press.type = ButtonPress;
+    press.display = core->display;
+    press.window = core->focused;
+    press.root = core->root;
+    press.subwindow = None;
+    press.time = CurrentTime;
+    press.x = x;
+    press.y = y;
+    press.x_root = root_x;
+    press.y_root = root_y;
+    press.state = 0;
+    press.button = Button2;
+    press.same_screen = True;
+    XSendEvent(core->display, core->focused, True, ButtonPressMask,
+               (XEvent *)&press);
+
+    press.type = ButtonRelease;
+    press.state = Button2Mask;
+    XSendEvent(core->display, core->focused, True, ButtonReleaseMask,
+               (XEvent *)&press);
+    XFlush(core->display);
+}
+
 /* --- what the wheel does --------------------------------------------------- */
 
 /* The workspace move a wheel button asks for, or 0.
@@ -275,6 +334,26 @@ static void input_event(WmCore *core, XEvent *event) {
     if (event->type != ButtonPress) {
         return;
     }
+
+    /* A button the script gave an action of its own is answered here, on the
+       desktop and on the manager's own chrome alike. The window under the
+       pointer gets an ordinary press by itself: this path only exists for the
+       presses that landed where there is no program to receive them. */
+    WmMouseAction action =
+        wm_config_mouse_action(&core->config, event->xbutton.button);
+    if (action == WM_MOUSE_PASTE) {
+        wm_input_paste(core);
+        return;
+    }
+    if (action == WM_MOUSE_WORKSPACE_NEXT) {
+        wm_workspace_step(core, 1);
+        return;
+    }
+    if (action == WM_MOUSE_WORKSPACE_PREV) {
+        wm_workspace_step(core, -1);
+        return;
+    }
+
     /* Only the two wheel buttons are the desktop's business, and only when the
        config asked for something other than "left to the program". Everything
        else is a click, and a click belongs to whatever is under the pointer —

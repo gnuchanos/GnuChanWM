@@ -87,6 +87,7 @@
 #include "wm_frame.h"
 #include "wm_frame_geometry.h"
 #include "wm_frame_internal.h"
+#include "wm_randr.h"
 #include "wm_workspace.h"
 
 /* The chrome — the border, the title bar and the buttons — and the frame's
@@ -410,6 +411,37 @@ int frame_hint_size(int value, int base, int increment, int minimum) {
     return value;
 }
 
+/* The part of the desktop a frame may occupy.
+ *
+ * The core keeps the answer — the screen less the bars and less client struts —
+ * so that placement, maximise, the clamp and _NET_WORKAREA all agree. The
+ * fallback recomputes it from the screen if the core has not published one yet
+ * (a frame created before the first event of the session). */
+static void frame_workarea_at(WmCore *core, int point_x, int point_y,
+                              int *x, int *y, int *width, int *height) {
+    if (core->workarea_width > 0 && core->workarea_height > 0) {
+        wm_randr_workarea_at(core, point_x, point_y, x, y, width, height);
+        return;
+    }
+
+    int screen_width = core->width > 1
+                           ? core->width
+                           : DisplayWidth(core->display, core->screen);
+    int screen_height = core->height > 1
+                            ? core->height
+                            : DisplayHeight(core->display, core->screen);
+    wm_config_workarea(&core->config, screen_width, screen_height,
+                       x, y, width, height);
+}
+
+static void frame_workarea(WmCore *core, const WmFrame *frame,
+                           int *x, int *y, int *width, int *height) {
+    frame_workarea_at(core,
+                      frame->x + frame_width(frame) / 2,
+                      frame->y + frame_height(frame) / 2,
+                      x, y, width, height);
+}
+
 /* Keep a frame's TITLE BAR reachable after the client asks to be resized.
  *
  * THE SIZE IS NOT TOUCHED — and that is the correction. This function used to
@@ -434,21 +466,12 @@ int frame_hint_size(int value, int base, int increment, int minimum) {
  * larger than the screen is left where it is — there is no place to put it
  * where both edges are inside, and moving it would only hide more of it. */
 void frame_clamp_to_workarea(WmCore *core, WmFrame *frame) {
-    int screen_width = core->desktop_width > 1 ? core->desktop_width
-                                               : (core->width > 1 ? core->width
-                                                                  : DisplayWidth(core->display,
-                                                                                 core->screen));
-    int screen_height = core->desktop_height > 1 ? core->desktop_height
-                                                 : (core->height > 1 ? core->height
-                                                                    : DisplayHeight(core->display,
-                                                                                   core->screen));
     int area_x = 0;
     int area_y = 0;
     int area_width = 0;
     int area_height = 0;
 
-    wm_config_workarea(&core->config, screen_width, screen_height,
-                       &area_x, &area_y, &area_width, &area_height);
+    frame_workarea(core, frame, &area_x, &area_y, &area_width, &area_height);
 
     /* Pull the frame back so its right and bottom edges stay inside the area —
        but only when the frame is small enough to fit. A window larger than the
@@ -730,16 +753,9 @@ void wm_frame_sync(WmCore *core, WmFrame *frame) {
    and a newly opened one agree about where the desktop ends. Without this a
    maximised window covers the bar, and the bar is the one thing on this
    desktop that has to stay reachable — there is no panel behind it. */
-static void frame_screen_size(WmCore *core, int *x, int *y,
-                              int *width, int *height) {
-    int screen_width = core->width > 1 ? core->width
-                                       : DisplayWidth(core->display,
-                                                      core->screen);
-    int screen_height = core->height > 1 ? core->height
-                                         : DisplayHeight(core->display,
-                                                         core->screen);
-    wm_config_workarea(&core->config, screen_width, screen_height,
-                       x, y, width, height);
+static void frame_screen_size(WmCore *core, const WmFrame *frame,
+                              int *x, int *y, int *width, int *height) {
+    frame_workarea(core, frame, x, y, width, height);
 }
 
 /* The largest a client on this desktop may be: THE SCREEN less the frame's own
@@ -805,7 +821,7 @@ void frame_clamp_size_to_workarea(WmCore *core, WmFrame *frame) {
     int area_width = 0;
     int area_height = 0;
 
-    frame_screen_size(core, &area_x, &area_y, &area_width, &area_height);
+    frame_screen_size(core, frame, &area_x, &area_y, &area_width, &area_height);
 
     int max_width = area_width - 2 * frame_border_of(frame);
     int max_height = area_height - frame_title_of(frame)
@@ -849,7 +865,7 @@ void wm_frame_maximize(WmCore *core, WmFrame *frame) {
     int area_y = 0;
     int area_width = 0;
     int area_height = 0;
-    frame_screen_size(core, &area_x, &area_y, &area_width, &area_height);
+    frame_screen_size(core, frame, &area_x, &area_y, &area_width, &area_height);
 
     frame->maximized = 1;
     /* Keep a 5px margin to all sides so the window still covers the screen
@@ -955,8 +971,17 @@ void wm_frame_restore(WmCore *core, WmFrame *frame) {
     if (!frame->minimized) {
         return;
     }
+    /* A frame on another desk is not the one on screen. Clearing `minimized`
+       here used to leave the flag off while the window stayed unmapped, so the
+       next `wanted` check in wm_workspace_apply() would never map it either —
+       the window was restored only in the manager's own bookkeeping.
+       wm_frame_activate() switches to the frame's desk first and calls this
+       again, so the flag is cleared on the one path that can actually show
+       it. */
+    if (frame->workspace != core->current_workspace) {
+        return;
+    }
     frame->minimized = 0;
-    if (frame->workspace != core->current_workspace) { return; }
     XMapRaised(core->display, frame->frame);
 
     /* A window that was put away comes back whole. The frame and the client
@@ -967,6 +992,14 @@ void wm_frame_restore(WmCore *core, WmFrame *frame) {
 }
 
 void wm_frame_activate(WmCore *core, WmFrame *frame) {
+    /* Activating a window on another desk means going there: the window
+       cannot be raised or focused while its frame is unmapped. The switch
+       maps every ordinary window on that desk and leaves a minimized one
+       alone, so the restore below is still the call that brings this one
+       back. */
+    if (frame->workspace != core->current_workspace) {
+        wm_workspace_switch(core, frame->workspace);
+    }
     if (frame->minimized) {
         wm_frame_restore(core, frame);
 
@@ -1008,10 +1041,66 @@ WmFrame *wm_frame_create(WmCore *core, Window client) {
         return NULL;
     }
 
+    /* A client whose depth or visual differs from the screen's default cannot
+       be reparented into a default-depth frame: XReparentWindow refuses the
+       mismatch with BadMatch. Such a window is framed at its own visual and
+       depth instead (with a private colormap and GC), which is what depth-32
+       ARGB clients need and also covers other visuals the server hands out.
+       Only a window with no usable visual is left unmapped-as-framed. */
+    Visual *frame_visual = DefaultVisual(core->display, core->screen);
+    int frame_depth = DefaultDepth(core->display, core->screen);
+    if (attributes.depth != frame_depth ||
+        attributes.visual != frame_visual) {
+        if (!attributes.visual) {
+            fprintf(stderr,
+                    "gnuchanwm: manage: window 0x%lx has depth %d but no "
+                    "visual; mapped directly\n",
+                    (unsigned long)client, attributes.depth);
+            XMapWindow(core->display, client);
+            XFlush(core->display);
+            return NULL;
+        }
+        frame_visual = attributes.visual;
+        frame_depth = attributes.depth;
+    }
+
     WmFrame *frame = &core->frames[core->frame_count];
     memset(frame, 0, sizeof(*frame));
     frame->client = client;
     wm_workspace_place(core, frame);
+
+    /* Honour _NET_WM_DESKTOP if the client set it before mapping.
+     * A session manager restoring windows, or a launcher that knows which
+     * workspace a program belongs to, sets this property before the MapRequest.
+     * Without this the window always lands on the current workspace, ignoring
+     * the placement hint.
+     * Only values in the valid range are accepted; 0xFFFFFFFF ("all desktops")
+     * is left on the current workspace because this desktop has no sticky
+     * window concept. */
+    {
+        Atom actual_type = None;
+        int actual_format = 0;
+        unsigned long items = 0;
+        unsigned long after = 0;
+        unsigned char *prop_data = NULL;
+        if (XGetWindowProperty(core->display, client, core->net_wm_desktop,
+                               0, 1, False, XA_CARDINAL, &actual_type,
+                               &actual_format, &items, &after,
+                               &prop_data) == Success) {
+            if (prop_data && actual_type == XA_CARDINAL &&
+                actual_format == 32 && items >= 1) {
+                long requested = *(long *)prop_data;
+                int count = wm_workspace_count(core);
+                if (requested >= 0 && requested < count) {
+                    frame->workspace = (int)requested;
+                }
+            }
+            if (prop_data) {
+                XFree(prop_data);
+            }
+        }
+    }
+
     /* The desk the window landed on is published on the client itself, so a
        dock reading _NET_WM_DESKTOP can tell which workspace it belongs to. */
     wm_frame_publish_desktop(core, frame);
@@ -1019,18 +1108,38 @@ WmFrame *wm_frame_create(WmCore *core, Window client) {
     frame->client_height = attributes.height > 1 ? attributes.height : 24;
     frame->border = style_border_width(core);
 
-    /* New windows are centred on the primary/default monitor rather than being
-       dropped at 0,0. The default monitor is the one the desktop uses most, so
-       this keeps opening windows in the visible usable area and avoids the
-       "block stuck at the top-left" behaviour. */
-    int screen_width = core->width > 1 ? core->width
-                                       : DisplayWidth(core->display,
-                                                      core->screen);
-    int screen_height = core->height > 1 ? core->height
+    /* New windows open on the monitor the pointer is on, centred in that
+       monitor's usable area. On a single-monitor desktop this is the same
+       centre the old code used; on two monitors it stops every program opening
+       on the first one regardless of where the user is working. */
+    int pointer_x = 0;
+    int pointer_y = 0;
+    {
+        Window root_return = None;
+        Window child_return = None;
+        int window_x = 0;
+        int window_y = 0;
+        unsigned int mask = 0;
+        if (!XQueryPointer(core->display, core->root, &root_return,
+                           &child_return, &pointer_x, &pointer_y,
+                           &window_x, &window_y, &mask)) {
+            pointer_x = core->width > 1 ? core->width / 2
+                                        : DisplayWidth(core->display,
+                                                       core->screen) / 2;
+            pointer_y = core->height > 1 ? core->height / 2
                                          : DisplayHeight(core->display,
-                                                         core->screen);
-    int centered_x = (screen_width - frame_width(frame)) / 2;
-    int centered_y = (screen_height - frame_height(frame)) / 2;
+                                                         core->screen) / 2;
+        }
+    }
+
+    int monitor_x = 0;
+    int monitor_y = 0;
+    int monitor_width = 0;
+    int monitor_height = 0;
+    (void)wm_randr_monitor_at(core, pointer_x, pointer_y, &monitor_x,
+                              &monitor_y, &monitor_width, &monitor_height);
+    int centered_x = monitor_x + (monitor_width - frame_width(frame)) / 2;
+    int centered_y = monitor_y + (monitor_height - frame_height(frame)) / 2;
     frame->x = centered_x;
     frame->y = centered_y;
 
@@ -1056,8 +1165,8 @@ WmFrame *wm_frame_create(WmCore *core, Window client) {
     int area_y = 0;
     int area_width = 0;
     int area_height = 0;
-    wm_config_workarea(&core->config, core->width, core->height,
-                       &area_x, &area_y, &area_width, &area_height);
+    frame_workarea_at(core, pointer_x, pointer_y,
+                      &area_x, &area_y, &area_width, &area_height);
 
     if (frame->x < area_x) {
         frame->x = area_x;
@@ -1113,15 +1222,78 @@ WmFrame *wm_frame_create(WmCore *core, Window client) {
     frame->natural_width = frame->client_width;
     frame->natural_height = frame->client_height;
 
-    frame->frame = XCreateSimpleWindow(
-        core->display, core->root, frame->x, frame->y,
-        (unsigned int)frame_width(frame),
-        (unsigned int)frame_height(frame),
-        0, 0, core->style.panel);
+    /* Create the frame window.
+     *
+     * An ARGB client has to live inside a parent of its own depth — the server
+     * refuses the reparent otherwise — so a depth-32 frame is made at the
+     * client's visual, with a colormap and a GC of its own. The drawing code
+     * uses those instead of the screen-wide core->gc; see wm_frame_draw.c.
+     *
+     * The frame's background is transparent (pixel 0, alpha 0) so the client's
+     * own translucent pixels blend with the desktop through a compositor.
+     * Every decoration pixel is painted opaquely by wm_frame_draw(); only the
+     * client's rectangle is left clear. */
+    frame->visual = frame_visual;
+    frame->depth = frame_depth;
+    frame->gc = None;
+    frame->frame_colormap = DefaultColormap(core->display, core->screen);
+    frame->frame_colormap_owned = 0;
+
+    if (frame_depth != DefaultDepth(core->display, core->screen) ||
+        frame_visual != DefaultVisual(core->display, core->screen)) {
+        frame->frame_colormap = XCreateColormap(core->display, core->root,
+                                                frame_visual, AllocNone);
+        if (frame->frame_colormap == None) {
+            fprintf(stderr,
+                    "gnuchanwm: manage: cannot make a colormap for window "
+                    "0x%lx; mapped directly\n", (unsigned long)client);
+            XMapWindow(core->display, client);
+            XFlush(core->display);
+            return NULL;
+        }
+        frame->frame_colormap_owned = 1;
+
+        XSetWindowAttributes frame_attributes;
+        memset(&frame_attributes, 0, sizeof(frame_attributes));
+        frame_attributes.background_pixel = 0;
+        frame_attributes.border_pixel = 0;
+        frame_attributes.colormap = frame->frame_colormap;
+        frame->frame = XCreateWindow(
+            core->display, core->root, frame->x, frame->y,
+            (unsigned int)frame_width(frame),
+            (unsigned int)frame_height(frame), 0,
+            (unsigned int)frame_depth, InputOutput, frame_visual,
+            CWBackPixel | CWBorderPixel | CWColormap, &frame_attributes);
+        if (frame->frame != None) {
+            frame->gc = XCreateGC(core->display, frame->frame, 0, NULL);
+        }
+    } else {
+        frame->frame = XCreateSimpleWindow(
+            core->display, core->root, frame->x, frame->y,
+            (unsigned int)frame_width(frame),
+            (unsigned int)frame_height(frame),
+            0, 0, core->style.panel);
+    }
     if (frame->frame == None) {
+        if (frame->frame_colormap_owned) {
+            XFreeColormap(core->display, frame->frame_colormap);
+            frame->frame_colormap = None;
+            frame->frame_colormap_owned = 0;
+        }
         return NULL;
     }
-
+    if (frame->gc == None && frame_depth != DefaultDepth(core->display,
+                                                         core->screen)) {
+        /* A 32-bit frame without its own GC would draw with core->gc, which
+           belongs to the default depth; that raises BadMatch on the first
+           fill. Fail closed rather than leave a window that cannot be drawn. */
+        XDestroyWindow(core->display, frame->frame);
+        frame->frame = None;
+        XFreeColormap(core->display, frame->frame_colormap);
+        frame->frame_colormap = None;
+        frame->frame_colormap_owned = 0;
+        return NULL;
+    }
     /* The frame is override-redirect, and this has to be set before it is
        mapped. The root redirects structure, so a normal window's map comes
        back to us as a MapRequest; without this the manager would receive a
@@ -1333,21 +1505,57 @@ void wm_frame_destroy(WmCore *core, WmFrame *frame, int client_gone) {
         XFreePixmap(core->display, frame->buffer);
         frame->buffer = None;
     }
+    if (frame->gc != None) {
+        XFreeGC(core->display, frame->gc);
+        frame->gc = None;
+    }
     if (frame->frame != None) {
         XDestroyWindow(core->display, frame->frame);
+        frame->frame = None;
     }
-    if (core->focused == frame->client) {
+    if (frame->frame_colormap_owned && frame->frame_colormap != None) {
+        XFreeColormap(core->display, frame->frame_colormap);
+        frame->frame_colormap = None;
+        frame->frame_colormap_owned = 0;
+    }
+
+    /* If the window being destroyed had keyboard focus, move focus to another
+       window before removing it from the tables. Leaving focus on a dead
+       client can leave the session without a focused window and, in some
+       cases, make input handling behave badly after a client (such as Steam)
+       closes several windows in quick succession. */
+    int was_focused = (core->focused == frame->client);
+    if (was_focused) {
         core->focused = 0;
     }
+
     /* A window that is gone must leave the focus order too, or the switcher
        would try to activate a window the server no longer has. */
     wm_focus_forget(core, frame->client);
+
+    Window refocus = None;
+    if (was_focused) {
+        WmFrame *next = wm_focus_previous(core);
+        if (next) {
+            refocus = next->client;
+        }
+    }
 
     /* Take the frame out of the table by moving the last one into its place.
        Order does not matter here, and this keeps the array packed. */
     int index = (int)(frame - core->frames);
     core->frames[index] = core->frames[core->frame_count - 1];
     core->frame_count--;
+
+    if (was_focused) {
+        if (refocus != None) {
+            wm_focus_set(core, refocus);
+        } else {
+            XSetInputFocus(core->display, core->root, RevertToPointerRoot,
+                           CurrentTime);
+            XDeleteProperty(core->display, core->root, core->net_active_window);
+        }
+    }
     XFlush(core->display);
 }
 

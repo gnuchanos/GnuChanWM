@@ -321,9 +321,21 @@ static void target_ensure(WmCore *core, Drawable target, int width, int height) 
         target_picture = None;
     }
 
-    XRenderPictFormat *format =
-        XRenderFindVisualFormat(core->display,
-                                DefaultVisual(core->display, core->screen));
+    /* The target may be a depth-32 frame buffer, and its picture must use a
+       format that matches that depth. The default visual's format describes a
+       24-bit drawable and makes XRenderCreatePicture fail on an ARGB pixmap. */
+    Window root_return;
+    int x_return, y_return;
+    unsigned int width_return, height_return, border_return, depth_return = 0;
+    XRenderPictFormat *format = NULL;
+    if (XGetGeometry(core->display, target, &root_return, &x_return, &y_return,
+                     &width_return, &height_return, &border_return,
+                     &depth_return) && depth_return == 32) {
+        format = XRenderFindStandardFormat(core->display, PictStandardARGB32);
+    } else {
+        format = XRenderFindVisualFormat(
+            core->display, DefaultVisual(core->display, core->screen));
+    }
     if (!format) {
         target_drawable = None;
         return;

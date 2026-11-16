@@ -239,6 +239,23 @@ typedef struct WmFrame {
     Pixmap buffer;
     int buffer_width, buffer_height;
 
+    /* The visual, depth and colormap the frame window was made at.
+     *
+     * A 32-bit (ARGB) client can only be reparented into a frame of its own
+     * depth — XReparentWindow answers BadMatch when the two differ — so such a
+     * frame is made at the client's visual and given a colormap of its own.
+     * Every other frame keeps the screen's defaults and owns no colormap.
+     *
+     * `gc` is the graphics context that matches the frame's depth. The shared
+     * core->gc belongs to the screen's depth and cannot draw into a depth-32
+     * drawable; it is None for ordinary frames, which keep using core->gc.
+     * Both the colormap and the GC are released in wm_frame_destroy(). */
+    Visual *visual;
+    int depth;
+    Colormap frame_colormap;
+    int frame_colormap_owned;
+    GC gc;
+
     int has_name;        /* whether the client named itself                  */
     char name[160];
 

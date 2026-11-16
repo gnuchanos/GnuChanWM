@@ -15,6 +15,19 @@
 
 #include "wm_module.h"
 
+/* The monitor under a point, in root coordinates. Returns 1 and fills the
+   rectangle when RandR knows about a monitor there, and 0 with the whole
+   screen when it does not (no RandR, or before the first monitor query). */
+int wm_randr_monitor_at(WmCore *core, int x, int y,
+                        int *mx, int *my, int *mw, int *mh);
+
+/* The published workarea restricted to the monitor under a point. A window on
+   a second monitor must not be clamped to the first one's bar or to the
+   virtual screen's far edge; this is the one computation placement, maximise
+   and fullscreen share. */
+void wm_randr_workarea_at(WmCore *core, int x, int y,
+                          int *wx, int *wy, int *ww, int *wh);
+
 extern const WmModule wm_randr_module;
 
 #endif /* GNUCHANWM_RANDR_H */

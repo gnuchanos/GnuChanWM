@@ -14,11 +14,14 @@
  * when something goes wrong the log is the only record, and the log is what a
  * terminal is opened to show.
  */
+#include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <sys/types.h>
 #include <unistd.h>
 
 #include "wm_core.h"
@@ -27,11 +30,17 @@
 
 #define GNUCHANWM_VERSION "0.1.0"
 
-/* Where the WM writes what it has to say. /tmp is used rather than the home
-   directory because it is the one place always writable, whatever user the
-   session runs as, and it survives only until the next boot — which is the
-   right lifetime for a start-up log. */
-static const char *LOG_PATH = "/tmp/gnuchanwm.log";
+/* Where the WM writes what it has to say.
+ *
+ * A log in a fixed /tmp path is a file another user on the same machine can
+ * pre-create as a symlink, so the manager's own messages could be made to land
+ * in a file the attacker chose. The session's state directory is where a log
+ * belongs anyway: it is per-user, it survives until the user removes it, and
+ * the server and the user's own tools look there. The path is built at start-up
+ * into this buffer; the /tmp fallback is per-uid and opened with O_NOFOLLOW, so
+ * even a machine with no writable home still has a log that cannot be hijacked
+ * by a symlink. */
+static char log_path[4096] = "/tmp/gnuchanwm.log";
 
 /* Set by the signal handler and read by the loop. Only a flag of this exact
    type may be touched from a handler. */
@@ -108,13 +117,116 @@ static void register_modules(WmCore *core) {
     wm_register(core, &wm_idle_module);
 }
 
+/* Make a directory and every directory above it, without following a symlink
+   on the way. A state directory that already exists as a file or a symlink is
+   refused rather than written through: the log is this process's own file, and
+   following somebody else's link is exactly how a log ends up somewhere it was
+   not meant to go. */
+static int ensure_directory(const char *path) {
+    char partial[4096];
+    size_t length = strlen(path);
+
+    if (length == 0 || length >= sizeof(partial)) {
+        return -1;
+    }
+    memcpy(partial, path, length + 1);
+
+    for (char *at = partial + 1; *at; at++) {
+        if (*at != '/') {
+            continue;
+        }
+        *at = '\0';
+
+        struct stat info;
+        if (lstat(partial, &info) == 0) {
+            if (!S_ISDIR(info.st_mode)) {
+                return -1;
+            }
+        } else if (errno == ENOENT) {
+            if (mkdir(partial, 0700) != 0 && errno != EEXIST) {
+                return -1;
+            }
+        } else {
+            return -1;
+        }
+        *at = '/';
+    }
+
+    struct stat info;
+    if (lstat(partial, &info) == 0) {
+        return S_ISDIR(info.st_mode) ? 0 : -1;
+    }
+    if (errno != ENOENT) {
+        return -1;
+    }
+    if (mkdir(partial, 0700) != 0 && errno != EEXIST) {
+        return -1;
+    }
+    return 0;
+}
+
+/* Choose the log's path. $XDG_STATE_HOME is the session's own state directory
+   when the environment names one; ~/.local/state is what XDG says it is when
+   it does not. A home that cannot be written falls back to a per-uid file under
+   /tmp rather than silently having no log at all. */
+static void resolve_log_path(void) {
+    const char *state = getenv("XDG_STATE_HOME");
+    const char *home = getenv("HOME");
+    char directory[4096] = "";
+
+    if (state && state[0] == '/') {
+        snprintf(directory, sizeof(directory), "%s/gnuchanwm", state);
+    } else if (home && home[0] == '/') {
+        snprintf(directory, sizeof(directory),
+                 "%s/.local/state/gnuchanwm", home);
+    }
+
+    if (directory[0] &&
+        ensure_directory(directory) == 0 &&
+        strlen(directory) + strlen("/gnuchanwm.log") < sizeof(log_path)) {
+        snprintf(log_path, sizeof(log_path), "%s/gnuchanwm.log", directory);
+        return;
+    }
+
+    snprintf(log_path, sizeof(log_path), "/tmp/gnuchanwm-%ld.log",
+             (long)getuid());
+}
+
 /* Send everything the WM prints to the log as well as to stderr. Called
-   before anything can print, so no message is ever missing from the log. */
+   before anything can print, so no message is ever missing from the log.
+
+   The file is opened append-only and with O_NOFOLLOW, and is verified after
+   the fact to be a regular file owned by this user. A log that is truncated on
+   every start is a log that has already lost the crash it was opened to
+   explain; a log another user can point elsewhere is a log that is not worth
+   reading. */
 static void open_log(void) {
-    int fd = open(LOG_PATH, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    resolve_log_path();
+
+    int fd = open(log_path,
+                  O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW | O_CLOEXEC,
+                  0600);
+    if (fd < 0 && strncmp(log_path, "/tmp/gnuchanwm-", 15) != 0) {
+        snprintf(log_path, sizeof(log_path), "/tmp/gnuchanwm-%ld.log",
+                 (long)getuid());
+        fd = open(log_path,
+                  O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW | O_CLOEXEC,
+                  0600);
+    }
     if (fd < 0) {
         return;
     }
+
+    struct stat info;
+    if (fstat(fd, &info) != 0 || !S_ISREG(info.st_mode) ||
+        info.st_uid != getuid()) {
+        close(fd);
+        return;
+    }
+    /* The mode is for a file this call creates; an older log may have wider
+       permissions from an earlier version, so it is tightened here too. */
+    fchmod(fd, 0600);
+
     dup2(fd, STDERR_FILENO);
     close(fd);
     setvbuf(stderr, NULL, _IOLBF, 0);
@@ -128,10 +240,10 @@ static void show_failure(void) {
     fprintf(stderr, "%s\n",
             gnuchan_lang_t("wm_startup_failed"));
     fflush(stderr);
-    if (wm_spawn_terminal_displaying(LOG_PATH) != 0) {
+    if (wm_spawn_terminal_displaying(log_path) != 0) {
         char msg[256];
         snprintf(msg, sizeof(msg),
-                 gnuchan_lang_t("wm_see_log"), LOG_PATH);
+                 gnuchan_lang_t("wm_see_log"), log_path);
         fprintf(stderr, "%s\n", msg);
     }
 }
@@ -156,9 +268,9 @@ int main(int argc, char **argv) {
                    "unmade.\n"
                    "\n"
                    "Super+1..N goes to a workspace and Super+Shift+1..N sends\n"
-                   "the focused window to one and stays where you are. How\n"
-                   "many there are is what the settings config's layout widget\n"
-                   "asks for.\n"
+                   "the focused window to one and follows it there. How many\n"
+                   "there are is what the settings config's layout widget asks\n"
+                   "for.\n"
                    "\n"
                    "The title bar's buttons minimise, maximise and close, and\n"
                    "the desktop's own button opens the session menu. It is\n"

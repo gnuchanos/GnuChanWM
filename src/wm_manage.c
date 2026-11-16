@@ -74,6 +74,12 @@ static int manage_is_unmanaged_type(WmCore *core, Window window) {
 
     Atom dock = wm_atom(core, "_NET_WM_WINDOW_TYPE_DOCK");
     Atom splash = wm_atom(core, "_NET_WM_WINDOW_TYPE_SPLASH");
+    Atom notification = wm_atom(core, "_NET_WM_WINDOW_TYPE_NOTIFICATION");
+    Atom tooltip = wm_atom(core, "_NET_WM_WINDOW_TYPE_TOOLTIP");
+    Atom popup_menu = wm_atom(core, "_NET_WM_WINDOW_TYPE_POPUP_MENU");
+    Atom combo = wm_atom(core, "_NET_WM_WINDOW_TYPE_COMBO");
+    Atom dnd = wm_atom(core, "_NET_WM_WINDOW_TYPE_DND");
+    Atom menu = wm_atom(core, "_NET_WM_WINDOW_TYPE_MENU");
 
     Atom actual_type = None;
     int actual_format = 0;
@@ -88,7 +94,10 @@ static int manage_is_unmanaged_type(WmCore *core, Window window) {
         if (data && actual_type == XA_ATOM && actual_format == 32) {
             Atom *atoms = (Atom *)data;
             for (unsigned long i = 0; i < items; i++) {
-                if (atoms[i] == dock || atoms[i] == splash) {
+                if (atoms[i] == dock || atoms[i] == splash ||
+                    atoms[i] == notification || atoms[i] == tooltip ||
+                    atoms[i] == popup_menu || atoms[i] == combo ||
+                    atoms[i] == dnd || atoms[i] == menu) {
                     unmanaged = 1;
                     break;
                 }
@@ -146,7 +155,8 @@ static void manage_read_fullscreen_hint(WmCore *core, WmFrame *frame) {
 static void manage_map(WmCore *core, Window window) {
     if (manage_is_unmanaged_type(core, window)) {
         /* Mapped as the program asked, with no frame: it said it is not a
-           window to decorate. */
+           window to decorate. A notification or transient popup should also
+           appear above other windows, so it is raised after being mapped. */
         XWindowAttributes attributes;
         if (XGetWindowAttributes(core->display, window, &attributes)) {
             fprintf(stderr,
@@ -156,6 +166,7 @@ static void manage_map(WmCore *core, Window window) {
                     attributes.width, attributes.height);
         }
         XMapWindow(core->display, window);
+        XRaiseWindow(core->display, window);
         return;
     }
 
@@ -199,22 +210,69 @@ static void manage_map(WmCore *core, Window window) {
 /* The EWMH activation request, as the dock (and any task list or pager) sends
    it. It arrives on the ROOT and names the client in its window field; it is a
    ClientMessage with message_type _NET_ACTIVE_WINDOW, a source indication in
-   data.l[0] and a timestamp in data.l[1] which this manager does not need.
+   data.l[0] and a timestamp in data.l[1].
  *
  * Without an answer here, a program that asks this manager to bring a window
  * forward — the dock's category list clicking a row, a task list clicking an
  * entry — is asking nothing: the request is dropped and the window the user
  * chose stays where it is. The manager already knows what "go to this window"
  * means (wm_frame_activate: restore, raise, focus), so this is only the wire
- * that carries the request to it. */
+ * that carries the request to it.
+ *
+ * The source and timestamp are what separate that click from a program trying
+ * to raise itself over the window the user is typing in. See the checks in the
+ * function below. */
 static void manage_active_message(WmCore *core, XClientMessageEvent *message) {
     if (message->message_type != core->net_active_window) {
         return;
     }
-    WmFrame *frame = wm_frame_find(core, message->window);
-    if (frame) {
-        wm_frame_activate(core, frame);
+
+    /* The message must name the window it is about. A client is free to set
+       the event's window field to something else; the protocol says the request
+       is for message->window, and checking it costs nothing. */
+    if (message->window == None) {
+        return;
     }
+    WmFrame *frame = wm_frame_find(core, message->window);
+    if (!frame) {
+        return;
+    }
+
+    /* EWMH source indication: 0 is an old client that named no source, 1 is an
+       application asking for itself, 2 is a pager or task list acting on the
+       user's click. The timestamp is the time of the user event that caused
+       the request, and the whole point of it is focus-stealing prevention: a
+       program that raises itself must not take the keyboard from the window
+       the user is typing in. A pager is the user's own click and is always
+       honoured; an application has to carry a timestamp at least as new as the
+       last input this manager saw. */
+    long source = message->data.l[0];
+    Time timestamp = (Time)message->data.l[1];
+
+    if (source != 2) {
+        if (timestamp != 0 && core->last_user_time != 0 &&
+            (long)(timestamp - core->last_user_time) < 0) {
+            fprintf(stderr,
+                    "gnuchanwm: ignoring a stale _NET_ACTIVE_WINDOW request "
+                    "for 0x%lx (request %lu, last input %lu)\n",
+                    (unsigned long)message->window,
+                    (unsigned long)timestamp,
+                    (unsigned long)core->last_user_time);
+            return;
+        }
+        if (source == 1 && timestamp == 0) {
+            /* An application with no timestamp cannot prove the user asked.
+               Refusing the request is what keeps a program from taking the
+               keyboard merely because it started. Pagers (source 2) do not
+               come through this branch. */
+            fprintf(stderr,
+                    "gnuchanwm: ignoring _NET_ACTIVE_WINDOW for 0x%lx: no "
+                    "user timestamp\n", (unsigned long)message->window);
+            return;
+        }
+    }
+
+    wm_frame_activate(core, frame);
 }
 
 static void manage_state_message(WmCore *core, XClientMessageEvent *message) {
@@ -297,7 +355,7 @@ static void manage_configure(WmCore *core, XConfigureRequestEvent *request) {
 
     XConfigureWindow(core->display, request->window,
                      (unsigned int)request->value_mask, &changes);
-    XSync(core->display, False);
+    XFlush(core->display);
 }
 
 static void manage_unmap(WmCore *core, Window window) {

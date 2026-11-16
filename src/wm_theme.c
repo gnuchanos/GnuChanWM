@@ -196,11 +196,17 @@ static int choose_cursor_size(void) {
 
 /* The keys this module owns in the resource manager. Everything else in the
    property is somebody else's — xterm's faceName, Xft's rendering, whatever a
-   login script put there with xrdb — and must survive a write from here. */
+   login script put there with xrdb — and must survive a write from here.
+
+   Xft.dpi is deliberately NOT in this list. The DPI is the screen's own
+   property, not the window manager's: forcing 96 on a HiDPI panel made every
+   Xft program draw smaller than the user asked for, and it overrode whatever
+   the session had set. A resource manager that names no Xft.dpi leaves X to
+   work it out from the screen, which is what a session that never set one
+   expects. */
 static const char *const MANAGED_RESOURCE_KEYS[] = {
     "Xcursor.theme",
     "Xcursor.size",
-    "Xft.dpi",
 };
 #define MANAGED_RESOURCE_KEY_COUNT \
     ((int)(sizeof(MANAGED_RESOURCE_KEYS) / sizeof(MANAGED_RESOURCE_KEYS[0])))
@@ -270,8 +276,7 @@ static void publish_to_resource_manager(WmCore *core, const char *cursor_theme,
     char ours[256];
     snprintf(ours, sizeof(ours),
              "Xcursor.theme:\t%s\n"
-             "Xcursor.size:\t%d\n"
-             "Xft.dpi:\t96\n",
+             "Xcursor.size:\t%d\n",
              cursor_theme, cursor_size);
 
     Atom resources_atom = wm_atom(core, "RESOURCE_MANAGER");
@@ -415,8 +420,114 @@ static void load_user_resources(void) {
     }
 }
 
+/* Whether a line in a GTK settings file sets one of the keys this module owns.
+   Those are the only lines a reload replaces; every other line — the user's
+   font, their dark-theme preference, keys GTK or another tool wrote — is kept
+   exactly as it was. */
+static int gtk_setting_is_managed(const char *line, size_t length) {
+    static const char *const keys[] = {
+        "gtk-theme-name",
+        "gtk-icon-theme-name",
+        "gtk-cursor-theme-name",
+        "gtk-cursor-theme-size",
+    };
+    for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) {
+        size_t key_length = strlen(keys[i]);
+        if (length < key_length) {
+            continue;
+        }
+        if (strncmp(line, keys[i], key_length) != 0) {
+            continue;
+        }
+        if (length == key_length || line[key_length] == '=' ||
+            line[key_length] == ' ' || line[key_length] == '\t') {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* Read a whole file into a string, or NULL when it does not exist. */
+static char *read_whole_file(const char *path, size_t *length_out) {
+    FILE *file = fopen(path, "r");
+    if (!file) {
+        return NULL;
+    }
+
+    size_t capacity = 4096;
+    size_t length = 0;
+    char *text = malloc(capacity);
+    if (!text) {
+        fclose(file);
+        return NULL;
+    }
+
+    for (;;) {
+        if (length + 1024 + 1 > capacity) {
+            size_t grown = capacity * 2;
+            char *bigger = realloc(text, grown);
+            if (!bigger) {
+                free(text);
+                fclose(file);
+                return NULL;
+            }
+            text = bigger;
+            capacity = grown;
+        }
+        size_t got = fread(text + length, 1, capacity - length - 1, file);
+        length += got;
+        if (got == 0) {
+            break;
+        }
+    }
+    fclose(file);
+    text[length] = '\0';
+    if (length_out) {
+        *length_out = length;
+    }
+    return text;
+}
+
+/* Copy a settings file without the lines this module owns. What is left is the
+   user's: their font, their theme preference, anything another tool put there. */
+static char *gtk_settings_keep_user_lines(const char *text,
+                                          size_t *length_out) {
+    size_t capacity = strlen(text) + 1;
+    char *kept = malloc(capacity);
+    if (!kept) {
+        return NULL;
+    }
+
+    size_t output = 0;
+    const char *line = text;
+    while (*line) {
+        const char *end = strchr(line, '\n');
+        size_t length = end ? (size_t)(end - line) : strlen(line);
+        if (!gtk_setting_is_managed(line, length)) {
+            memcpy(kept + output, line, length);
+            output += length;
+            if (end) {
+                kept[output++] = '\n';
+            }
+        }
+        if (!end) {
+            break;
+        }
+        line = end + 1;
+    }
+    kept[output] = '\0';
+    *length_out = output;
+    return kept;
+}
+
 /* One GTK settings file. GTK 3 and GTK 4 read the same keys from their own
-   file, so the same text goes to both. */
+   file, so the same text goes to both.
+ *
+ * The file is MERGED, not replaced. It used to be truncated and rewritten with
+ * a hardcoded `gtk-font-name=Sans 10` and a forced dark theme, which threw away
+ * the user's own font and any other setting they had put there on every start.
+ * Only the theme keys belong to the session: they are replaced, and every other
+ * line survives untouched. */
 static void write_gtk_settings(const char *home, const char *version,
                                const char *gtk_theme, const char *icon_theme,
                                const char *cursor_theme, int cursor_size) {
@@ -428,20 +539,73 @@ static void write_gtk_settings(const char *home, const char *version,
     char path[4096 + 32];
     snprintf(path, sizeof(path), "%s/settings.ini", directory);
 
+    size_t user_length = 0;
+    char *whole = read_whole_file(path, NULL);
+    char *kept = whole ? gtk_settings_keep_user_lines(whole, &user_length)
+                       : NULL;
+    free(whole);
+    if (!kept) {
+        kept = calloc(1, 1);
+        user_length = 0;
+        if (!kept) {
+            return;
+        }
+    }
+
+    /* Insert the managed keys after the first [Settings] header, so a file
+       with other sections keeps them and a user's own lines stay where they
+       are. A file with no header gets one at the top. */
+    size_t insert = 0;
+    int has_header = 0;
+    for (size_t i = 0; i < user_length;) {
+        size_t end = i;
+        while (end < user_length && kept[end] != '\n') {
+            end++;
+        }
+        size_t line_length = end - i;
+        if (line_length >= 10 &&
+            strncmp(kept + i, "[Settings]", 10) == 0) {
+            insert = (end < user_length) ? end + 1 : end;
+            has_header = 1;
+            break;
+        }
+        if (end >= user_length) {
+            break;
+        }
+        i = end + 1;
+    }
+
     FILE *file = fopen(path, "w");
     if (!file) {
+        free(kept);
         return;
     }
+
+    if (!has_header) {
+        fprintf(file, "[Settings]\n");
+    } else {
+        fwrite(kept, 1, insert, file);
+        if (insert > 0 && kept[insert - 1] != '\n') {
+            /* The header was the last line and had no newline of its own. */
+            fputc('\n', file);
+        }
+    }
+
     fprintf(file,
-            "[Settings]\n"
             "gtk-theme-name=%s\n"
             "gtk-icon-theme-name=%s\n"
             "gtk-cursor-theme-name=%s\n"
-            "gtk-cursor-theme-size=%d\n"
-            "gtk-font-name=Sans 10\n"
-            "gtk-application-prefer-dark-theme=true\n",
+            "gtk-cursor-theme-size=%d\n",
             gtk_theme, icon_theme, cursor_theme, cursor_size);
+
+    if (has_header) {
+        fwrite(kept + insert, 1, user_length - insert, file);
+    } else {
+        fwrite(kept, 1, user_length, file);
+    }
+
     fclose(file);
+    free(kept);
 }
 
 /* --- the module ----------------------------------------------------------- */

@@ -58,6 +58,8 @@ int wm_workspace_count(const WmCore *core) {
 }
 
 void wm_workspace_apply(WmCore *core) {
+    WmFrame *focused = NULL;
+
     for (int i = 0; i < core->frame_count; i++) {
         WmFrame *frame = &core->frames[i];
 
@@ -86,12 +88,24 @@ void wm_workspace_apply(WmCore *core) {
         }
 
         if (wanted && !shown) {
-            XMapRaised(core->display, frame->frame);
+            /* Map without raising every window: raising each in table order
+               makes the last-managed window end up on top on every switch.
+               The focused window on this workspace is raised once below. */
+            XMapWindow(core->display, frame->frame);
             wm_frame_draw(core, frame);
         } else if (!wanted && shown) {
             XUnmapWindow(core->display, frame->frame);
         }
     }
+
+    if (core->focused != None) {
+        focused = wm_frame_find(core, core->focused);
+        if (focused && focused->workspace == core->current_workspace &&
+            !focused->minimized) {
+            wm_frame_raise(core, focused);
+        }
+    }
+
     XFlush(core->display);
 }
 
@@ -157,6 +171,16 @@ static void workspace_settle(WmCore *core, int workspace) {
     workspace_focus_stay(core, workspace);
 
     wm_workspace_apply(core);
+
+    /* Reassert focus/raise for the workspace's active window after mapping so
+       the window that should be in front stays in front on return. */
+    if (core->focused != None) {
+        WmFrame *focused = wm_frame_find(core, core->focused);
+        if (focused && focused->workspace == workspace && !focused->minimized) {
+            wm_frame_raise(core, focused);
+            wm_focus_set(core, focused->client);
+        }
+    }
 
     /* Tell the root which desktop is current, so a pager or a dock follows the
        switch rather than showing the windows of the desk the user just left.

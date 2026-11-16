@@ -210,6 +210,202 @@ void core_publish_desktops(WmCore *core) {
                     (unsigned char *)&current, 1);
 }
 
+/* Read a window's strut into `values`, preferring the partial form. Returns the
+   number of cardinals read — 4 from _NET_WM_STRUT, 12 from the partial one —
+   or 0 when the window reserves nothing. The partial form's extra values are
+   the spans each edge covers; the first four mean the same thing in both. */
+static int workarea_read_strut(WmCore *core, Window window,
+                               unsigned long *values) {
+    Atom actual_type = None;
+    int actual_format = 0;
+    unsigned long items = 0;
+    unsigned long after = 0;
+    unsigned char *data = NULL;
+
+    if (XGetWindowProperty(core->display, window, core->net_wm_strut_partial,
+                           0, 12, False, XA_CARDINAL, &actual_type,
+                           &actual_format, &items, &after, &data) == Success &&
+        data) {
+        if (actual_type == XA_CARDINAL && actual_format == 32 && items >= 4) {
+            int count = items > 12 ? 12 : (int)items;
+            for (int i = 0; i < count; i++) {
+                values[i] = ((unsigned long *)data)[i];
+            }
+            XFree(data);
+            return count;
+        }
+        XFree(data);
+        data = NULL;
+    }
+
+    if (XGetWindowProperty(core->display, window, core->net_wm_strut,
+                           0, 4, False, XA_CARDINAL, &actual_type,
+                           &actual_format, &items, &after, &data) == Success &&
+        data) {
+        if (actual_type == XA_CARDINAL && actual_format == 32 && items >= 4) {
+            for (int i = 0; i < 4; i++) {
+                values[i] = ((unsigned long *)data)[i];
+            }
+            XFree(data);
+            return 4;
+        }
+        XFree(data);
+    }
+    return 0;
+}
+
+/* The widest strip every viewable root child reserves on each edge. A dock is
+   usually an override-redirect or unmanaged window, so this walks the root's
+   children rather than the frame table: the frame table does not hold the very
+   windows whose struts matter. */
+static void workarea_struts(WmCore *core, int *left, int *right,
+                            int *top, int *bottom) {
+    *left = 0;
+    *right = 0;
+    *top = 0;
+    *bottom = 0;
+
+    Window root_return = None;
+    Window parent_return = None;
+    Window *children = NULL;
+    unsigned int count = 0;
+    if (!XQueryTree(core->display, core->root, &root_return, &parent_return,
+                    &children, &count)) {
+        return;
+    }
+
+    for (unsigned int i = 0; i < count; i++) {
+        XWindowAttributes attributes;
+        if (!XGetWindowAttributes(core->display, children[i], &attributes)) {
+            continue;
+        }
+        if (attributes.map_state != IsViewable) {
+            continue;
+        }
+
+        unsigned long values[12] = { 0 };
+        if (workarea_read_strut(core, children[i], values) < 4) {
+            continue;
+        }
+        if (values[0] > (unsigned long)*left) {
+            *left = (int)values[0];
+        }
+        if (values[1] > (unsigned long)*right) {
+            *right = (int)values[1];
+        }
+        if (values[2] > (unsigned long)*top) {
+            *top = (int)values[2];
+        }
+        if (values[3] > (unsigned long)*bottom) {
+            *bottom = (int)values[3];
+        }
+    }
+    if (children) {
+        XFree(children);
+    }
+}
+
+void core_publish_workarea(WmCore *core) {
+    int screen_width = core->width > 1
+                           ? core->width
+                           : DisplayWidth(core->display, core->screen);
+    int screen_height = core->height > 1
+                            ? core->height
+                            : DisplayHeight(core->display, core->screen);
+
+    int x = 0;
+    int y = 0;
+    int width = screen_width;
+    int height = screen_height;
+    wm_config_workarea(&core->config, screen_width, screen_height,
+                       &x, &y, &width, &height);
+
+    int strut_left = 0;
+    int strut_right = 0;
+    int strut_top = 0;
+    int strut_bottom = 0;
+    workarea_struts(core, &strut_left, &strut_right,
+                    &strut_top, &strut_bottom);
+
+    int left_edge = x > strut_left ? x : strut_left;
+    int top_edge = y > strut_top ? y : strut_top;
+    int right_edge = x + width;
+    if (screen_width - strut_right < right_edge) {
+        right_edge = screen_width - strut_right;
+    }
+    int bottom_edge = y + height;
+    if (screen_height - strut_bottom < bottom_edge) {
+        bottom_edge = screen_height - strut_bottom;
+    }
+
+    /* A dock that reserves the whole screen would leave a negative workarea;
+       one pixel is the least that still gives a window a place to be. */
+    if (right_edge <= left_edge) {
+        right_edge = left_edge + 1;
+    }
+    if (bottom_edge <= top_edge) {
+        bottom_edge = top_edge + 1;
+    }
+    if (left_edge < 0) {
+        left_edge = 0;
+    }
+    if (top_edge < 0) {
+        top_edge = 0;
+    }
+    if (right_edge > screen_width) {
+        right_edge = screen_width;
+    }
+    if (bottom_edge > screen_height) {
+        bottom_edge = screen_height;
+    }
+    if (right_edge <= left_edge) {
+        right_edge = left_edge + 1;
+    }
+    if (bottom_edge <= top_edge) {
+        bottom_edge = top_edge + 1;
+    }
+
+    int new_x = left_edge;
+    int new_y = top_edge;
+    int new_width = right_edge - left_edge;
+    int new_height = bottom_edge - top_edge;
+
+    /* Publishing the same rectangle again is common: every Map/Unmap/Destroy
+       reaches here, and so do strut property changes that did not move anything.
+       Skipping the write avoids pointless property churn and, on busy clients
+       like Steam, keeps the event loop from spending its time restating a fact
+       nobody changed. */
+    if (core->workarea_x == new_x && core->workarea_y == new_y &&
+        core->workarea_width == new_width &&
+        core->workarea_height == new_height) {
+        return;
+    }
+
+    core->workarea_x = new_x;
+    core->workarea_y = new_y;
+    core->workarea_width = new_width;
+    core->workarea_height = new_height;
+
+    int desktops = wm_workspace_count(core);
+    if (desktops < 1) {
+        desktops = 1;
+    }
+    long *values = calloc((size_t)desktops * 4, sizeof(long));
+    if (!values) {
+        return;
+    }
+    for (int i = 0; i < desktops; i++) {
+        values[i * 4 + 0] = core->workarea_x;
+        values[i * 4 + 1] = core->workarea_y;
+        values[i * 4 + 2] = core->workarea_width;
+        values[i * 4 + 3] = core->workarea_height;
+    }
+    XChangeProperty(core->display, core->root, core->net_workarea,
+                    XA_CARDINAL, 32, PropModeReplace,
+                    (unsigned char *)values, desktops * 4);
+    free(values);
+}
+
 static void core_publish_supported(WmCore *core) {
     Atom supported[] = {
         core->net_supported,
@@ -231,6 +427,14 @@ static void core_publish_supported(WmCore *core) {
         core->net_current_desktop,
         core->net_number_of_desktops,
         core->net_wm_desktop,
+        /* The workarea a dock reads to place itself, and the two strut
+           properties this manager reads from it. All three are advertised
+           together: a dock that sees _NET_WORKAREA but not the struts would
+           place itself over the bar, and one that sees the struts but not the
+           workarea would reserve space nobody publishes. */
+        core->net_workarea,
+        core->net_wm_strut,
+        core->net_wm_strut_partial,
     };
     XChangeProperty(core->display, core->root, core->net_supported,
                     XA_ATOM, 32, PropModeReplace,
@@ -354,6 +558,9 @@ int wm_core_init(WmCore *core) {
     core->net_wm_state = wm_atom(core, "_NET_WM_STATE");
     core->net_wm_state_fullscreen =
         wm_atom(core, "_NET_WM_STATE_FULLSCREEN");
+    core->net_workarea = wm_atom(core, "_NET_WORKAREA");
+    core->net_wm_strut = wm_atom(core, "_NET_WM_STRUT");
+    core->net_wm_strut_partial = wm_atom(core, "_NET_WM_STRUT_PARTIAL");
     core->net_current_desktop = wm_atom(core, "_NET_CURRENT_DESKTOP");
     core->net_number_of_desktops = wm_atom(core, "_NET_NUMBER_OF_DESKTOPS");
     core->net_wm_desktop = wm_atom(core, "_NET_WM_DESKTOP");
@@ -396,7 +603,7 @@ int wm_core_init(WmCore *core) {
        anything can be placed on one. A dock reads these to decide which
        workspace to show. */
     core_publish_desktops(core);
-    XSync(core->display, False);
+    core_publish_workarea(core);
 
     return 0;
 }
@@ -448,11 +655,26 @@ static void core_call_ticks(WmCore *core) {
 }
 
 static void core_dispatch(WmCore *core, XEvent *event) {
-    /* A window that was just mapped, unmapped or destroyed changes the client
-       list, so it is republished before the modules see it. */
-    if (event->type == MapNotify || event->type == UnmapNotify ||
-        event->type == DestroyNotify) {
-        core_publish_client_list(core);
+    /* Remember when the user last did something. _NET_ACTIVE_WINDOW requests
+       carry the timestamp of the event that caused them, and comparing the two
+       is what tells a dock click (new) from a program raising itself (old). */
+    switch (event->type) {
+    case KeyPress:
+        core->last_user_time = event->xkey.time;
+        break;
+    case ButtonPress:
+    case ButtonRelease:
+        core->last_user_time = event->xbutton.time;
+        break;
+    case MotionNotify:
+        core->last_user_time = event->xmotion.time;
+        break;
+    case EnterNotify:
+    case LeaveNotify:
+        core->last_user_time = event->xcrossing.time;
+        break;
+    default:
+        break;
     }
 
     for (int i = 0; i < core->modules.count; i++) {
@@ -460,6 +682,32 @@ static void core_dispatch(WmCore *core, XEvent *event) {
         if (module->event) {
             module->event(core, event);
         }
+    }
+
+    /* A window that was just mapped, unmapped or destroyed changes the client
+       list. It is republished AFTER the modules have handled the event, not
+       before: the frame table is what the list is built from, and it is the
+       manage module that adds a frame on MapNotify and removes one on
+       UnmapNotify/DestroyNotify. Publishing first would put a window that is
+       already gone in the list (and leave the new one out) until some later
+       event happened to correct it. */
+    if (event->type == MapNotify || event->type == UnmapNotify ||
+        event->type == DestroyNotify) {
+        core_publish_client_list(core);
+        /* Recomputing the workarea means walking every root child and reading
+           strut properties: expensive, and on a busy client (Steam, or a game
+           creating helper windows) it blocks the event loop long enough to look
+           like a freeze. A dock that changes the reserved space does so by
+           setting or clearing its strut, which arrives as PropertyNotify below;
+           so ordinary map/unmap/destroy traffic does not force a full scan. */
+    }
+
+    /* A strut is a property, and a dock is free to change it after it has been
+       mapped: a panel that grows when its tray fills is the usual case. */
+    if (event->type == PropertyNotify &&
+        (event->xproperty.atom == core->net_wm_strut ||
+         event->xproperty.atom == core->net_wm_strut_partial)) {
+        core_publish_workarea(core);
     }
 }
 

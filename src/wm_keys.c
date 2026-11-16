@@ -88,6 +88,20 @@ static void action_close_focused(WmCore *core, const char *command) {
     }
 }
 
+/* Fit the focused window's content to its frame, or put it back.
+ *
+ * This is the remedy for a program that draws at a fixed size and ignores its
+ * resize: the frame is the user's to shape, and the picture inside it is scaled
+ * to fit. It is a key rather than a button because it is the one window action
+ * that changes how the content is drawn rather than where the window is. */
+static void action_toggle_scaling(WmCore *core, const char *command) {
+    (void)command;
+    WmFrame *frame = wm_frame_find(core, core->focused);
+    if (frame) {
+        wm_frame_toggle_scaling(core, frame);
+    }
+}
+
 /* Go back to the window that was in use before this one.
  *
  * The target is the most recently used window, not the next one in the frame
@@ -208,9 +222,9 @@ static const KeyAction WORKSPACE_ACTIONS[WM_WORKSPACE_KEY_MAX] = {
     action_workspace_9,  action_workspace_10, action_workspace_11,
 };
 
-/* Super+Shift+1..N: send the focused window to that workspace and stay here.
-   The same twelve numbers as above, and the mirror image of them — one set
-   goes to a desk, the other sends something to it. */
+/* Super+Shift+1..N: send the focused window to that workspace and follow it
+   there. The same twelve numbers as above, and the mirror image of them — one
+   set goes to a desk, the other takes the focused window with it. */
 static void action_move_to_0(WmCore *core, const char *command) { (void)command; wm_workspace_move(core, 0); }
 static void action_move_to_1(WmCore *core, const char *command) { (void)command; wm_workspace_move(core, 1); }
 static void action_move_to_2(WmCore *core, const char *command) { (void)command; wm_workspace_move(core, 2); }
@@ -273,6 +287,10 @@ static const KeyBinding BUILT_IN[] = {
     { Mod1Mask, XK_s,      action_screen_saver,   "" },
     { Mod1Mask, XK_l,      action_lock_screen,    "" },
     { Mod4Mask, XK_l,      action_lock_screen,    "" },
+    /* Alt+Shift+S fits the focused window's content to its frame, and puts it
+       back. The plain Alt+S above is the screen saver, so the scaling toggle
+       takes the shifted variant rather than a key a program may want. */
+    { Mod1Mask | ShiftMask, XK_s, action_toggle_scaling, "" },
     /* Last, and it has to stay last: keys_init() adds this one entry when the
        script DID bind something, because it is the way back from a script that
        bound nothing usable. Anything added below it would take its place. */
@@ -321,6 +339,10 @@ static KeyAction action_for(const char *written) {
     }
     if (strcasecmp(leaf, "Close") == 0) {
         return action_close_focused;
+    }
+    if (strcasecmp(leaf, "ToggleScaling") == 0 ||
+        strcasecmp(leaf, "Scale") == 0) {
+        return action_toggle_scaling;
     }
     if (strcasecmp(leaf, "Switch") == 0 ||
         strcasecmp(leaf, "NextWindow") == 0 ||

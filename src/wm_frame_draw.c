@@ -32,6 +32,19 @@
 
 /* --- drawing -------------------------------------------------------------- */
 
+/* Turn a palette pixel into the frame's own colour space.
+ *
+ * The palette is allocated in the screen's default colormap, where a pixel is
+ * 0xRRGGBB. A depth-32 frame draws through an ARGB visual, where the top byte
+ * is alpha: the same value would be fully transparent. The style's colours are
+ * opaque by definition, so set the alpha byte and keep the RGB. */
+static unsigned long frame_colour(const WmFrame *frame, unsigned long colour) {
+    if (frame->depth != 32) {
+        return colour;
+    }
+    return 0xff000000UL | (colour & 0x00ffffffUL);
+}
+
 /* Shorten text until it fits, ending it with an ellipsis. A window title can
    be any length and a bar is a fixed width, so the title has to give. */
 static void frame_clip(Display *display, XftFont *font, const char *text,
@@ -80,35 +93,41 @@ static void frame_ensure_buffer(WmCore *core, WmFrame *frame,
         XFreePixmap(core->display, frame->buffer);
         frame->buffer = None;
     }
+    /* The copy must be at the frame's depth: XCopyArea refuses a pixmap and a
+       window whose depths differ, which is exactly what a 24-bit buffer in a
+       32-bit frame would be. */
     frame->buffer = XCreatePixmap(core->display, frame->frame,
                                   (unsigned int)width, (unsigned int)height,
-                                  (unsigned int)DefaultDepth(core->display,
-                                                             core->screen));
+                                  (unsigned int)(frame->depth > 0
+                                      ? frame->depth
+                                      : DefaultDepth(core->display,
+                                                     core->screen)));
     frame->buffer_width = width;
     frame->buffer_height = height;
 }
 
 /* One button's glyph. The three are drawn from the same box so the bar reads
    as one row of controls rather than three decorations. */
-static void frame_draw_button(WmCore *core, Drawable target, int x, int y,
+static void frame_draw_button(WmCore *core, const WmFrame *frame, GC gc,
+                              Drawable target, int x, int y,
                               WmFrameButton button, int maximized) {
     Display *display = core->display;
     const WmStyle *style = &core->style;
     int inset = 4;
 
-    XSetForeground(display, core->gc, style->field);
-    XFillRectangle(display, target, core->gc, x, y,
+    XSetForeground(display, gc, frame_colour(frame, style->field));
+    XFillRectangle(display, target, gc, x, y,
                    WM_BUTTON_SIZE, WM_BUTTON_SIZE);
-    XSetForeground(display, core->gc, style->accent);
-    XDrawRectangle(display, target, core->gc, x, y,
+    XSetForeground(display, gc, frame_colour(frame, style->accent));
+    XDrawRectangle(display, target, gc, x, y,
                    WM_BUTTON_SIZE - 1, WM_BUTTON_SIZE - 1);
 
     switch (button) {
     case WM_BUTTON_CLOSE:
-        XDrawLine(display, target, core->gc,
+        XDrawLine(display, target, gc,
                   x + inset, y + inset,
                   x + WM_BUTTON_SIZE - inset, y + WM_BUTTON_SIZE - inset);
-        XDrawLine(display, target, core->gc,
+        XDrawLine(display, target, gc,
                   x + WM_BUTTON_SIZE - inset, y + inset,
                   x + inset, y + WM_BUTTON_SIZE - inset);
         break;
@@ -116,11 +135,11 @@ static void frame_draw_button(WmCore *core, Drawable target, int x, int y,
     case WM_BUTTON_MAXIMIZE:
         /* One box while the window is not maximised, two while it is: the glyph
            says what the button will do, which is put it back. */
-        XDrawRectangle(display, target, core->gc,
+        XDrawRectangle(display, target, gc,
                        x + inset, y + inset,
                        WM_BUTTON_SIZE - 2 * inset, WM_BUTTON_SIZE - 2 * inset);
         if (maximized) {
-            XDrawRectangle(display, target, core->gc,
+            XDrawRectangle(display, target, gc,
                            x + inset + 2, y + inset - 2,
                            WM_BUTTON_SIZE - 2 * inset,
                            WM_BUTTON_SIZE - 2 * inset);
@@ -128,7 +147,7 @@ static void frame_draw_button(WmCore *core, Drawable target, int x, int y,
         break;
 
     case WM_BUTTON_MINIMIZE:
-        XDrawLine(display, target, core->gc,
+        XDrawLine(display, target, gc,
                   x + inset, y + WM_BUTTON_SIZE - inset,
                   x + WM_BUTTON_SIZE - inset, y + WM_BUTTON_SIZE - inset);
         break;
@@ -186,6 +205,10 @@ void wm_frame_draw(WmCore *core, WmFrame *frame) {
        it, exactly as on any other window. */
     frame_ensure_buffer(core, frame, width, height);
     Drawable target = frame->buffer != None ? frame->buffer : frame->frame;
+    /* Both the buffer and the frame are at the frame's own depth, so its GC
+       must be used: core->gc was made for the screen's depth and raises
+       BadMatch when a depth-32 frame is drawn with it. */
+    GC gc = frame->gc != None ? frame->gc : core->gc;
 
     /* The border, painted as a filled band across the whole frame in the focus
        colour the script named. It is the band the client is inset by: the
@@ -201,9 +224,23 @@ void wm_frame_draw(WmCore *core, WmFrame *frame) {
        whatever the server left there - which is the stray line that appeared
        while only a one-pixel outline was drawn and the band beside it was left
        untouched. No pixel of the frame is left to the server now. */
-    XSetForeground(display, core->gc, border_colour);
-    XFillRectangle(display, target, core->gc, 0, 0,
+    XSetForeground(display, gc, frame_colour(frame, border_colour));
+    XFillRectangle(display, target, gc, 0, 0,
                    (unsigned int)width, (unsigned int)height);
+
+    /* An ARGB frame leaves its client rectangle transparent. The client window
+       covers it exactly when it is not scaled, and when it is scaled the
+       compositor paints the picture over it below. Under an external
+       compositor the transparent part is what lets the client's own alpha show
+       the desktop rather than the border colour behind it. */
+    if (frame->depth == 32) {
+        XSetForeground(display, gc, 0);
+        XFillRectangle(display, target, gc,
+                       (unsigned int)frame_border_of(frame),
+                       (unsigned int)WM_TITLE_HEIGHT,
+                       (unsigned int)frame->client_width,
+                       (unsigned int)frame->client_height);
+    }
 
     /* The window's content, when it is being drawn scaled. It goes over the
        border band exactly where the client sits — the same rectangle
@@ -222,8 +259,8 @@ void wm_frame_draw(WmCore *core, WmFrame *frame) {
     }
 
     /* The bar. */
-    XSetForeground(display, core->gc, bar_colour);
-    XFillRectangle(display, target, core->gc, 0, 0,
+    XSetForeground(display, gc, frame_colour(frame, bar_colour));
+    XFillRectangle(display, target, gc, 0, 0,
                    (unsigned int)width, WM_TITLE_HEIGHT);
 
     /* The line under it that says which window is active. It follows the band
@@ -231,8 +268,8 @@ void wm_frame_draw(WmCore *core, WmFrame *frame) {
        mark rather than a coloured border with an unrelated stripe in it. The
        band alone is two pixels and is the first thing lost against a busy
        window; the stripe is what carries the colour across the title bar. */
-    XSetForeground(display, core->gc, border_colour);
-    XFillRectangle(display, target, core->gc, 0, WM_TITLE_HEIGHT - 2,
+    XSetForeground(display, gc, frame_colour(frame, border_colour));
+    XFillRectangle(display, target, gc, 0, WM_TITLE_HEIGHT - 2,
                    (unsigned int)width, 2);
 
     /* The title, given the room the buttons leave. */
@@ -246,12 +283,22 @@ void wm_frame_draw(WmCore *core, WmFrame *frame) {
     int ascent = style->font ? style->font->ascent : 8;
     int descent = style->font ? style->font->descent : 2;
     int baseline = (WM_TITLE_HEIGHT + ascent - descent) / 2;
-    wm_style_text(display, core->screen, target, style->font, padding,
-                  baseline, label, style->text);
+    if (frame->gc != None) {
+        /* Xft must draw through the frame's own visual and colormap too; the
+           default pair describes a 24-bit drawable and cannot describe this
+           depth-32 one. */
+        wm_style_text_visual(display, frame->visual, frame->frame_colormap,
+                             target, style->font, padding, baseline, label,
+                             style->text);
+    } else {
+        wm_style_text(display, core->screen, target, style->font, padding,
+                      baseline, label, style->text);
+    }
 
     /* The buttons. */
     for (int i = 0; i < WM_BUTTON_COUNT; i++) {
-        frame_draw_button(core, target, button_x(frame, (WmFrameButton)i),
+        frame_draw_button(core, frame, gc, target,
+                          button_x(frame, (WmFrameButton)i),
                           button_y(), (WmFrameButton)i, frame->maximized);
     }
 
@@ -266,7 +313,7 @@ void wm_frame_draw(WmCore *core, WmFrame *frame) {
     /* Onto the screen in one operation, which is the whole point of the
        copy above. */
     if (target != frame->frame) {
-        XCopyArea(display, frame->buffer, frame->frame, core->gc,
+        XCopyArea(display, frame->buffer, frame->frame, gc,
                   0, 0, (unsigned int)width, (unsigned int)height, 0, 0);
     }
     XFlush(display);

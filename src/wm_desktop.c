@@ -421,6 +421,25 @@ static Cursor desktop_make_cursor(WmCore *core) {
     return desktop_draw_cursor(core);
 }
 
+void wm_desktop_refresh_cursor(WmCore *core) {
+    if (!core || !core->display) {
+        return;
+    }
+
+    Cursor cursor = desktop_make_cursor(core);
+    if (cursor == None) {
+        return;
+    }
+
+    Cursor previous = core->root_cursor;
+    XDefineCursor(core->display, core->root, cursor);
+    core->root_cursor = cursor;
+    if (previous != None && previous != cursor) {
+        XFreeCursor(core->display, previous);
+    }
+    XFlush(core->display);
+}
+
 /* --- what a widget says --------------------------------------------------- */
 
 /* Room for one workspace cell. It holds either a number or the symbol the

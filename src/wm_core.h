@@ -59,6 +59,14 @@ struct WmCore {
        never see its own writes. */
     Atom net_wm_state;
     Atom net_wm_state_fullscreen;
+    /* The workspace rectangle, and the two properties a dock uses to reserve
+       space of its own (_NET_WM_STRUT and its per-edge-spans variant). The
+       workarea is published on the root and recomputed whenever a bar, a dock
+       or the screen changes, so windows and pagers agree about where the
+       usable desktop ends. */
+    Atom net_workarea;
+    Atom net_wm_strut;
+    Atom net_wm_strut_partial;
     Atom wm_state;
     Atom wm_protocols;
     Atom wm_delete_window;
@@ -77,6 +85,12 @@ struct WmCore {
 
     /* The window that currently has input focus, 0 when none. */
     Window focused;
+
+    /* The time of the most recent user input this manager saw. A client that
+       asks to be activated carries the timestamp of the click or key that
+       caused the request; a timestamp older than this is a program trying to
+       raise itself over what the user is doing, and is ignored. */
+    Time last_user_time;
 
     /* Every window that has had the focus, most recent first, with no window
        appearing twice. The switcher key walks this rather than the frame
@@ -117,6 +131,14 @@ struct WmCore {
        fullscreen windows and the desktop use the resolution the user selected. */
     int desktop_width;
     int desktop_height;
+    /* The part of the desktop a window may occupy: the screen less the bars
+       and less the space client docks reserved with a strut. Every placement,
+       clamp and maximise reads this, so a window never opens underneath a bar
+       or a dock that reserved its strip. */
+    int workarea_x;
+    int workarea_y;
+    int workarea_width;
+    int workarea_height;
     int current_workspace;
 
     WmModuleList modules;
@@ -143,6 +165,14 @@ Atom wm_atom(WmCore *core, const char *name);
    changes (wm_workspace.c) or the number does (a reload). */
 void core_publish_desktops(WmCore *core);
 
+/* wm_core.c — recompute and publish _NET_WORKAREA. The rectangle is the screen
+   less the configured bars and less every viewable client's strut, and it is
+   also kept on the core so placement and maximise read the same answer the
+   property reports. Called after a config reload, after a RandR change, and
+   whenever a window that may carry a strut is mapped, unmapped or changes its
+   properties. */
+void core_publish_workarea(WmCore *core);
+
 /* Register a module. Call before wm_core_init(). Returns 0 on success. */
 int  wm_register(WmCore *core, const WmModule *module);
 
@@ -158,6 +188,9 @@ WmFrame *wm_focus_previous(WmCore *core);
 /* Forget a window that no longer exists, so the switcher cannot activate a
    window that has been closed. Called when a window is destroyed. */
 void wm_focus_forget(WmCore *core, Window window);
+
+/* wm_focus.c — drop focus from a window that is no longer viewable. */
+void wm_focus_sanitize(WmCore *core);
 
 /* wm_manage.c — re-draws a window's border in the focused/unfocused colour. */
 void wm_manage_frame(WmCore *core, Window window);
@@ -210,5 +243,11 @@ void wm_config_show_message(WmCore *core, const char *title,
    Called when the settings script is reloaded, so a changed TapToClick takes
    effect on the next save rather than at the next login. */
 void wm_input_apply(WmCore *core);
+
+/* wm_input.c — deliver a middle click to the focused window, for the button
+   the script configured as "paste". The click is synthetic and carries no
+   pointer position of its own; it is the program's own paste, asked for from
+   somewhere else. */
+void wm_input_paste(WmCore *core);
 
 #endif /* GNUCHANWM_CORE_H */

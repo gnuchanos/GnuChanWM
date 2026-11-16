@@ -22,6 +22,16 @@ binary goes to `/usr/local/bin/GnuChanWM` with a session entry at
 The makefile takes an action as its first argument: `install` (the default),
 `build`, `run` and `uninstall`.
 
+## Desktop menu
+
+Right-clicking the desktop opens the menu. Installed GnuChan applications are
+read from visible XDG `.desktop` entries and grouped under category tabs.
+Actions can also be selected with Up/Down and Enter; Escape closes the menu.
+Restart and shutdown are requested through logind, with a graphical polkit
+authorization fallback when needed. These requests run separately from the
+window manager, so a delayed or denied request does not block the menu or
+desktop.
+
 ## Dependencies
 
 The makefile probes for these headers and installs the matching package when one

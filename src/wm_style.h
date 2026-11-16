@@ -111,6 +111,16 @@ void wm_style_free(WmStyle *style, Display *display);
 void wm_style_text(Display *display, int screen, Drawable target, XftFont *font,
                    int x, int baseline, const char *text, unsigned long colour);
 
+/* The same drawing, through a caller's own visual and colormap.
+ *
+ * A depth-32 (ARGB) frame has a visual and colormap of its own. Xft binds its
+ * picture to the visual it is given, and the screen's default visual cannot
+ * describe a depth-32 drawable, so the frame drawing path passes its own pair
+ * here instead. Every other caller keeps using wm_style_text(). */
+void wm_style_text_visual(Display *display, Visual *visual, Colormap colormap,
+                          Drawable target, XftFont *font, int x, int baseline,
+                          const char *text, unsigned long colour);
+
 /* The width the text would take, so a caller can centre or clip it. */
 int  wm_style_text_width(Display *display, XftFont *font, const char *text);
 

@@ -84,16 +84,19 @@ void wm_focus_forget(WmCore *core, Window window) {
 
 WmFrame *wm_focus_previous(WmCore *core) {
     /* The front of the order is the window that is focused now, so the
-       previous one is the first entry after it that still exists. Entries are
-       checked against the frame table because a window can be named here after
-       it is gone; this must never offer a window the manager no longer has. */
+       previous one is the first entry after it that still exists on the
+       current workspace. Entries are checked against the frame table because
+       a window can be named here after it is gone; this must never offer a
+       window the manager no longer has. Staying on the current workspace
+       keeps Alt+Tab from jumping to a window the user cannot see on this
+       desktop. */
     for (int i = 0; i < core->focus_history_count; i++) {
         Window window = core->focus_history[i];
         if (window == core->focused) {
             continue;
         }
         WmFrame *frame = wm_frame_find(core, window);
-        if (frame) {
+        if (frame && frame->workspace == core->current_workspace) {
             return frame;
         }
     }
@@ -217,6 +220,24 @@ void wm_focus_set(WmCore *core, Window window) {
         return;
     }
 
+    /* Clicking the desktop means "no window has the keyboard", not "the root
+       window is the active window". EWMH readers — a task list, a pager —
+       expect _NET_ACTIVE_WINDOW to name a client or to be absent; publishing
+       the root's id there made every reader treat the desktop as a window and
+       left core->focused pointing at something no frame could ever match. */
+    if (window == core->root) {
+        if (core->focused == None || core->focused == core->root) {
+            return;
+        }
+        Window previous = core->focused;
+        core->focused = None;
+        XSetInputFocus(core->display, core->root, RevertToPointerRoot,
+                       CurrentTime);
+        XDeleteProperty(core->display, core->root, core->net_active_window);
+        wm_manage_frame(core, previous);
+        return;
+    }
+
     XWindowAttributes attributes;
     if (!XGetWindowAttributes(core->display, window, &attributes)) {
         return;
@@ -283,14 +304,54 @@ static int focus_init(WmCore *core) {
     return 0;
 }
 
+void wm_focus_sanitize(WmCore *core) {
+    if (!core || core->focused == None || core->focused == core->root) {
+        return;
+    }
+
+    XWindowAttributes attributes;
+    if (XGetWindowAttributes(core->display, core->focused, &attributes) &&
+        attributes.map_state == IsViewable) {
+        return;
+    }
+
+    /* The focused client is gone or no longer on screen (for example a window
+       withdrawn/minimized to tray by its application). Move focus to a sane
+       window so keyboard handling does not remain tied to a stale client. */
+    Window stale = core->focused;
+    core->focused = None;
+
+    WmFrame *next = wm_focus_previous(core);
+    if (next) {
+        wm_focus_set(core, next->client);
+        return;
+    }
+
+    XSetInputFocus(core->display, core->root, RevertToPointerRoot,
+                   CurrentTime);
+    XDeleteProperty(core->display, core->root, core->net_active_window);
+    if (stale != None) {
+        wm_focus_forget(core, stale);
+    }
+}
+
+static void focus_tick(WmCore *core) {
+    wm_focus_sanitize(core);
+}
+
 static void focus_event(WmCore *core, XEvent *event) {
     switch (event->type) {
     case EnterNotify: {
-        /* Focus the managed client when the pointer enters it, including when
-           the crossing is reported on one of its child widgets. */
-        if (event->xcrossing.mode == NotifyNormal) {
+        /* Focus follows the pointer, but only on a real crossing into the
+           window. NotifyInferior means the pointer moved inside the window's
+           own descendants, not into the window itself — refocusing there makes
+           focus jump back while the user is already working in the window.
+           Virtual crossings are the pointer moving "through" because stacking
+           changed, not because the hand moved to this window. */
+        if (event->xcrossing.mode == NotifyNormal &&
+            event->xcrossing.detail != NotifyInferior &&
+            event->xcrossing.detail != NotifyVirtual) {
             Window target = focus_target(core, event->xcrossing.window);
-            
             if (target != None) {
                 wm_focus_set(core, target);
             }
@@ -298,6 +359,14 @@ static void focus_event(WmCore *core, XEvent *event) {
         break;
     }
     case ButtonPress: {
+        /* A click with a button the script did NOT call "select" is not the
+           manager's: "none" leaves it to the program under the pointer, and
+           the menu, paste and workspace actions are answered by their own
+           modules. Only a select click focuses and raises here. */
+        if (wm_config_mouse_action(&core->config, event->xbutton.button) !=
+            WM_MOUSE_SELECT) {
+            break;
+        }
         Window client = focus_target(core, event->xbutton.window);
         wm_focus_click(core, client);
         /* Clicking a window brings it forward, which is what makes a stack of
@@ -309,6 +378,12 @@ static void focus_event(WmCore *core, XEvent *event) {
         }
         break;
     }
+    case UnmapNotify:
+    case DestroyNotify:
+        /* A client that disappears (e.g. minimized to tray, withdrawn, or
+           closed rapidly) must not leave stale keyboard focus behind. */
+        wm_focus_sanitize(core);
+        break;
     default:
         break;
     }
@@ -318,5 +393,7 @@ const WmModule wm_focus_module = {
     .name = "focus",
     .init = focus_init,
     .event = focus_event,
+    .tick = focus_tick,
+    .interval_ms = 250,
     .cleanup = NULL,
 };

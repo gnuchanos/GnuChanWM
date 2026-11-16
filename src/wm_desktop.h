@@ -27,6 +27,11 @@ typedef struct WmCore WmCore;
    for the stacking rule. */
 void wm_desktop_repaint(WmCore *core);
 
+/* Recreate and apply the root window cursor from the current theme/environment.
+   Called after theme/config changes so the desktop pointer matches the session
+   the user asked for, not only the one loaded at startup. */
+void wm_desktop_refresh_cursor(WmCore *core);
+
 /* Put the bar at the bottom of the stack, under every window.
  *
  * The bar and the windows are siblings on the root, and the bar belongs under

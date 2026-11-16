@@ -4,16 +4,11 @@
  * A window manager with no panel and no taskbar has exactly one place the user
  * can point at that is not a window: the desktop itself. This is what the
  * desktop's own button does — it opens a menu of the things that belong to the
- * session rather than to a window: ending it, one way to restart and one to
- * power off.
+ * session rather than to a window: the installed GnuChan applications, ending
+ * the session, restarting and powering off.
  *
- * There is one page, and it is the system's. A settings page used to sit
- * beside it as an empty placeholder, and it is gone: the desktop is configured
- * by the config alone. GnuChanWM.conf is the one place a setting is changed, and
- * a second place that edited the same values would be a second source of truth
- * to keep in step. A page row is therefore only drawn when there is more than
- * one page to choose between; with one page the menu opens straight onto its
- * entries. The table is still data: adding a page is adding a row.
+ * Application pages come from visible GnuChan .desktop entries, grouped by
+ * their desktop category. The system actions remain a separate page.
  *
  * It is drawn into its own override-redirect window so this manager does not
  * frame it — a menu with a title bar is not a menu — and the pointer is
@@ -21,9 +16,12 @@
  * menu rather than to whatever is under it.
  */
 #include <errno.h>
+#include <ctype.h>
+#include <dirent.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -43,11 +41,23 @@
 #define MENU_TAB_HEIGHT 28
 #define MENU_MIN_WIDTH 190
 #define MENU_TAB_GAP 2
-#define MENU_MAX_ENTRIES 8
+#define MENU_MAX_ENTRIES 32
+#define MENU_STATUS_HEIGHT 22
+#define MENU_APP_CATEGORY_COUNT 9
+#define MENU_MAX_TABS (MENU_APP_CATEGORY_COUNT + 1)
+#define MENU_NAME_LENGTH 128
+#define MENU_COMMAND_LENGTH 512
+
+static const char *APP_CATEGORY_NAMES[MENU_APP_CATEGORY_COUNT] = {
+    "GnuChan", "Internet", "Multimedia", "Graphics", "Office",
+    "Development", "Settings", "System", "Utilities",
+};
 
 typedef struct MenuEntry {
-    const char *label;
-    void (*action)(WmCore *core);
+    char label[MENU_NAME_LENGTH];
+    char command[MENU_COMMAND_LENGTH];
+    void (*action)(WmCore *core, const char *command);
+    int keep_open;
 } MenuEntry;
 
 typedef struct MenuTab {
@@ -70,6 +80,13 @@ static int menu_open = 0;
 static int menu_tab = 0;
 static int menu_width = 0;
 static int menu_height = 0;
+static int menu_selected = -1;
+static const char *menu_status = NULL;
+static pid_t power_request_pid = -1;
+static MenuTab menu_tabs[MENU_MAX_TABS];
+static int menu_tab_count = 0;
+static MenuEntry app_entries[MENU_APP_CATEGORY_COUNT][MENU_MAX_ENTRIES];
+static int app_entry_counts[MENU_APP_CATEGORY_COUNT];
 
 /* What the pointer is on: a tab index, MENU_HOVER_ENTRY + a row, or -1. */
 #define MENU_HOVER_ENTRY 100
@@ -77,12 +94,16 @@ static int menu_hover = -1;
 
 /* Where each tab and each row of the active page sits, filled by menu_layout
    from the same numbers the drawing uses. */
-static struct { int x, y, width, height; } tab_box[2];
+static struct { int x, y, width, height; } tab_box[MENU_MAX_TABS];
 static struct { int x, y, width, height; } entry_box[MENU_MAX_ENTRIES];
 
 static int inside(int x, int y, int bx, int by, int bw, int bh) {
     return x >= bx && x < bx + bw && y >= by && y < by + bh;
 }
+
+static void menu_layout(WmCore *core);
+static void menu_draw(WmCore *core);
+static int menu_load_apps(void);
 
 /* --- running a program and judging it -------------------------------------- */
 
@@ -96,8 +117,8 @@ static int inside(int x, int y, int bx, int by, int bw, int bh) {
  * exists but has no session to let it through, every later way would be
  * skipped for the first one's sake.
  *
- * The child leads its own process group, so a program that decides to ask a
- * terminal a question cannot take the menu's own input away from it. */
+ * The worker uses this helper for each non-interactive logind/polkit request;
+ * it never runs sudo or waits for input from a terminal. */
 static int run_program(char *const argv[]) {
     pid_t pid = fork();
     if (pid < 0) {
@@ -169,7 +190,8 @@ static int window_belongs_to_manager(WmCore *core, Window window) {
     return 0;
 }
 
-static void action_logout(WmCore *core) {
+static void action_logout(WmCore *core, const char *command) {
+    (void)command;
     Window root_return = None;
     Window parent_return = None;
     Window *children = NULL;
@@ -203,92 +225,507 @@ static void action_logout(WmCore *core) {
     core->running = 0;
 }
 
-/* Ask the machine to restart or to power off, trying each way a Debian may be
-   set up until one is accepted.
- *
- * The first way is sudo, because that is the way that works on a Debian where
- * the user may restart the machine: reboot and poweroff are root's, and a
- * session started by the greeter runs outside logind, so the polkit rule that
- * would let its owner do it is not matched — the plain call is refused, and
- * that refusal was being thrown away. systemctl and loginctl follow, and the
- * plain programs last, for a machine with no service manager at all.
- *
- * Every way is judged by its exit status before the next is tried: a way that
- * exists and refuses is not a way that works, and the first form of this
- * stopped at the first program it found. */
+/* Ask logind first, then use graphical polkit authorization if this session
+   does not have permission. This runs in a worker so a slow authorization
+   check cannot stop the window manager from handling input. */
 static int try_power(const char *verb, const char *direct_program) {
-    char *sudo_service[] = { "sudo", "-n", "systemctl", (char *)verb, NULL };
-    if (run_program(sudo_service) == 0) return 0;
-
-    char *sudo_direct[]  = { "sudo", "-n", (char *)direct_program, NULL };
-    if (run_program(sudo_direct) == 0) return 0;
-
-    char *via_service[]  = { "systemctl", (char *)verb, NULL };
+    char *via_service[] = {
+        "systemctl", "--no-block", (char *)verb, NULL
+    };
     if (run_program(via_service) == 0) return 0;
 
-    char *via_login[]    = { "loginctl", (char *)verb, NULL };
+    char *via_login[] = { "loginctl", (char *)verb, NULL };
     if (run_program(via_login) == 0) return 0;
 
-    char *direct[]       = { (char *)direct_program, NULL };
-    if (run_program(direct) == 0) return 0;
+    if (geteuid() == 0) {
+        char *direct[] = { (char *)direct_program, NULL };
+        if (run_program(direct) == 0) return 0;
+    }
+
+    char *authorized[] = {
+        "pkexec", "systemctl", "--no-block", (char *)verb, NULL
+    };
+    if (run_program(authorized) == 0) return 0;
 
     return -1;
 }
 
-/* The last way, taken only when none of the above were allowed: a terminal,
-   because it is the one place on this desktop where a password can be typed.
-   sudo's own prompt has nowhere to go when sudo is run from a menu, and a
-   request that waits forever for a password nobody can enter is the same as no
-   request at all. The window is opened and the command run inside it, so the
-   prompt lands where it can be answered. */
-static void power_in_terminal(const char *verb) {
-    const char *terminal = wm_terminal_program();
-    if (!terminal) {
-        fprintf(stderr, "gnuchanwm: could not %s: no terminal to ask in\n", verb);
+static void menu_set_status(WmCore *core, const char *status) {
+    menu_status = status;
+    if (menu_open) {
+        menu_layout(core);
+        XResizeWindow(core->display, menu_window,
+                      (unsigned int)menu_width, (unsigned int)menu_height);
+        menu_draw(core);
+    }
+}
+
+static void request_power(WmCore *core, const char *verb,
+                          const char *direct_program) {
+    if (power_request_pid > 0) {
+        menu_set_status(core, "A power request is already running");
         return;
     }
 
-    char command[128];
-    snprintf(command, sizeof(command), "sudo systemctl %s", verb);
-
-    char *modern[] = { (char *)terminal, "-e", "sh", "-c", command, NULL };
-    if (wm_spawn(terminal, modern) == 0) return;
-
-    char *classic[] = { (char *)terminal, "-e", "sudo", "systemctl",
-                        (char *)verb, NULL };
-    wm_spawn(terminal, classic);
-}
-
-static void action_reboot(WmCore *core) {
-    (void)core;
-    if (try_power("reboot", "/sbin/reboot") != 0) {
-        power_in_terminal("reboot");
+    pid_t pid = fork();
+    if (pid < 0) {
+        perror("gnuchanwm: start power request");
+        menu_set_status(core, "Could not start the power request");
+        return;
     }
+    if (pid == 0) {
+        if (setsid() < 0) {
+            _exit(127);
+        }
+        _exit(try_power(verb, direct_program) == 0 ? 0 : 1);
+    }
+
+    power_request_pid = pid;
+    menu_set_status(core, "Sending power request...");
 }
 
-static void action_shutdown(WmCore *core) {
+static void action_reboot(WmCore *core, const char *command) {
+    (void)command;
+    request_power(core, "reboot", "/sbin/reboot");
+}
+
+static void action_shutdown(WmCore *core, const char *command) {
+    (void)command;
+    request_power(core, "poweroff", "/sbin/poweroff");
+}
+
+static void action_launch_program(WmCore *core, const char *command) {
     (void)core;
-    if (try_power("poweroff", "/sbin/poweroff") != 0) {
-        power_in_terminal("poweroff");
+    if (command && command[0] && wm_spawn_command(command) != 0) {
+        fprintf(stderr, "gnuchanwm: could not start menu program: %s\n",
+                command);
     }
 }
 
 /* --- the table ------------------------------------------------------------- */
 
 static const MenuEntry SYSTEM_ENTRIES[] = {
-    { "logout",   action_logout   },
-    { "shutdown", action_shutdown },
-    { "reboot",   action_reboot   },
+    { "logout",   "", action_logout,   0 },
+    { "shutdown", "", action_shutdown, 1 },
+    { "reboot",   "", action_reboot,   1 },
 };
 
-/* One page, and it is the system's. see the note at the top of the file for
-   why there is no settings page beside it. */
-static const MenuTab MENU_TABS[] = {
-    { "system",   SYSTEM_ENTRIES,
-      (int)(sizeof(SYSTEM_ENTRIES) / sizeof(SYSTEM_ENTRIES[0])) },
-};
+static int contains_case_insensitive(const char *text, const char *needle) {
+    size_t needle_length = strlen(needle);
+    for (const char *at = text; at && *at; at++) {
+        if (strncasecmp(at, needle, needle_length) == 0) {
+            return 1;
+        }
+    }
+    return 0;
+}
 
-#define MENU_TAB_COUNT ((int)(sizeof(MENU_TABS) / sizeof(MENU_TABS[0])))
+/* Remove the field codes from a desktop entry's Exec line.
+ *
+ * The line is a command LINE, not a list of words: `Exec=prog --title "two
+ * words" %U` names three arguments, and the quotes are what keep the middle
+ * one whole. The output is handed to wm_spawn_command(), which splits it again
+ * with the same rule, so this function must remove the field codes without
+ * destroying the quoting that carries the grouping.
+ *
+ * A field code used to take the whole token with it. That was right only when
+ * the token was nothing but the code: `--file=%f` lost `--file=` as well, and
+ * a program whose name contained one lost its command. Only the code itself is
+ * removed now, and a token that was nothing but a code disappears because it
+ * becomes empty. `%%` is a literal percent sign and is kept. */
+static void desktop_exec_clean(const char *source, char *destination,
+                               size_t capacity) {
+    size_t output = 0;
+    const char *at = source;
+
+    while (*at && output + 1 < capacity) {
+        while (isspace((unsigned char)*at)) {
+            at++;
+        }
+        if (!*at) {
+            break;
+        }
+
+        char token[MENU_COMMAND_LENGTH];
+        size_t token_length = 0;
+        char quote = '\0';
+        int escaped = 0;
+        while (*at) {
+            char ch = *at;
+            if (!quote && isspace((unsigned char)ch)) {
+                break;
+            }
+            at++;
+
+            if (escaped) {
+                escaped = 0;
+                if (token_length + 2 < sizeof(token)) {
+                    token[token_length++] = '\\';
+                    token[token_length++] = ch;
+                }
+                continue;
+            }
+            if (ch == '\\' && quote != '\'') {
+                escaped = 1;
+                continue;
+            }
+            if (ch == '%' && *at) {
+                char code = *at++;
+                if (code == '%' && token_length + 1 < sizeof(token)) {
+                    token[token_length++] = '%';
+                }
+                continue;
+            }
+            if ((ch == '\'' || ch == '"') && (!quote || quote == ch)) {
+                quote = quote ? '\0' : ch;
+            }
+            if (token_length + 1 < sizeof(token)) {
+                token[token_length++] = ch;
+            }
+        }
+
+        if (token_length == 0) {
+            continue;
+        }
+        if (output && output + 1 < capacity) {
+            destination[output++] = ' ';
+        }
+        size_t copy = token_length;
+        if (copy > capacity - output - 1) {
+            copy = capacity - output - 1;
+        }
+        memcpy(destination + output, token, copy);
+        output += copy;
+    }
+    destination[output] = '\0';
+}
+
+static int desktop_is_gnuchan(const char *name, const char *command) {
+    if (contains_case_insensitive(name, "gnuchan")) {
+        return 1;
+    }
+
+    const char *executable = command;
+    while (isspace((unsigned char)*executable)) {
+        executable++;
+    }
+    if (*executable == '"' || *executable == '\'') {
+        executable++;
+    }
+    const char *end = executable;
+    while (*end && !isspace((unsigned char)*end) &&
+           *end != '"' && *end != '\'') {
+        end++;
+    }
+    const char *basename = executable;
+    for (const char *at = executable; at < end; at++) {
+        if (*at == '/') {
+            basename = at + 1;
+        }
+    }
+    char name_buffer[MENU_NAME_LENGTH];
+    size_t length = (size_t)(end - basename);
+    if (length >= sizeof(name_buffer)) {
+        length = sizeof(name_buffer) - 1;
+    }
+    memcpy(name_buffer, basename, length);
+    name_buffer[length] = '\0';
+    return contains_case_insensitive(name_buffer, "gnuchan");
+}
+
+static int desktop_category(const char *categories, const char *name,
+                            const char *command) {
+    char identity[MENU_NAME_LENGTH + MENU_COMMAND_LENGTH];
+    snprintf(identity, sizeof(identity), "%s %s", name, command);
+    if (contains_case_insensitive(identity, "bluetooth")) return 6;
+    if (contains_case_insensitive(identity, "wifi") ||
+        contains_case_insensitive(identity, "network") ||
+        contains_case_insensitive(identity, "browser")) return 1;
+    if (contains_case_insensitive(identity, "sound") ||
+        contains_case_insensitive(identity, "audio")) return 2;
+    if (contains_case_insensitive(identity, "image") ||
+        contains_case_insensitive(identity, "screenshot") ||
+        contains_case_insensitive(identity, "screenshoot")) return 3;
+    if (contains_case_insensitive(identity, "runner") ||
+        contains_case_insensitive(identity, "terminal") ||
+        contains_case_insensitive(identity, "fetch")) return 8;
+    if (contains_case_insensitive(identity, "welcome")) return 0;
+    if (contains_case_insensitive(identity, "settings") ||
+        contains_case_insensitive(identity, "desktop")) return 6;
+    if (contains_case_insensitive(identity, "filemanager") ||
+        contains_case_insensitive(identity, "softwarecenter") ||
+        contains_case_insensitive(identity, "top")) return 7;
+
+    if (categories[0]) {
+        const char *at = categories;
+        while (*at) {
+            const char *end = strchr(at, ';');
+            size_t length = end ? (size_t)(end - at) : strlen(at);
+            char category[64];
+            if (length >= sizeof(category)) {
+                length = sizeof(category) - 1;
+            }
+            memcpy(category, at, length);
+            category[length] = '\0';
+            if (!strcasecmp(category, "Network")) return 1;
+            if (!strcasecmp(category, "AudioVideo") ||
+                !strcasecmp(category, "Audio") ||
+                !strcasecmp(category, "Video")) return 2;
+            if (!strcasecmp(category, "Graphics")) return 3;
+            if (!strcasecmp(category, "Office")) return 4;
+            if (!strcasecmp(category, "Development") ||
+                !strcasecmp(category, "IDE")) return 5;
+            if (!strcasecmp(category, "Settings") ||
+                !strcasecmp(category, "DesktopSettings") ||
+                !strcasecmp(category, "HardwareSettings")) return 6;
+            if (!strcasecmp(category, "System")) return 7;
+            if (!strcasecmp(category, "Utility") ||
+                !strcasecmp(category, "FileTools") ||
+                !strcasecmp(category, "FileManager")) return 8;
+            if (!end) {
+                break;
+            }
+            at = end + 1;
+        }
+    }
+    return 0;
+}
+
+static int compare_menu_entries(const void *left, const void *right) {
+    const MenuEntry *a = left;
+    const MenuEntry *b = right;
+    return strcasecmp(a->label, b->label);
+}
+
+static void format_app_label(char *destination, size_t capacity,
+                             const char *name) {
+    const size_t prefix_length = sizeof("GnuChan") - 1;
+    if (strncasecmp(name, "GnuChan", prefix_length) != 0) {
+        snprintf(destination, capacity, "%s", name);
+        return;
+    }
+
+    size_t output = 0;
+    const char *at = name + prefix_length;
+    while (isspace((unsigned char)*at)) at++;
+    const char *prefix = "GnuChan";
+    for (size_t i = 0; prefix[i] && output + 1 < capacity; i++) {
+        destination[output++] = prefix[i];
+    }
+    if (!*at || output + 1 >= capacity) {
+        destination[output] = '\0';
+        return;
+    }
+    destination[output++] = ' ';
+
+    int previous = 0;
+    while (*at && output + 1 < capacity) {
+        unsigned char current = (unsigned char)*at;
+        if (isspace(current)) {
+            if (output && destination[output - 1] != ' ') {
+                destination[output++] = ' ';
+            }
+            previous = ' ';
+            at++;
+            continue;
+        }
+
+        unsigned char next = (unsigned char)at[1];
+        int camel_boundary = isupper(current) &&
+            ((islower((unsigned char)previous)) ||
+             (isupper((unsigned char)previous) && islower(next)));
+        if (camel_boundary && output > 0 &&
+            destination[output - 1] != ' ' && output + 1 < capacity) {
+            destination[output++] = ' ';
+        }
+        if ((previous == ' ' || previous == 0) && islower(current)) {
+            current = (unsigned char)toupper(current);
+        }
+        destination[output++] = (char)current;
+        previous = current;
+        at++;
+    }
+    while (output && destination[output - 1] == ' ') output--;
+    destination[output] = '\0';
+}
+
+static void menu_add_app(const char *name, const char *command,
+                         const char *categories) {
+    if (!name[0] || !command[0] || !desktop_is_gnuchan(name, command) ||
+        contains_case_insensitive(name, "installer") ||
+        contains_case_insensitive(command, "gnuchanos-installer") ||
+        contains_case_insensitive(command, "GnuChanInstall")) {
+        return;
+    }
+
+    for (int category = 0; category < MENU_APP_CATEGORY_COUNT; category++) {
+        for (int i = 0; i < app_entry_counts[category]; i++) {
+            const MenuEntry *existing = &app_entries[category][i];
+            if (!strcasecmp(existing->label, name) ||
+                !strcasecmp(existing->command, command)) {
+                return;
+            }
+        }
+    }
+
+    int category = desktop_category(categories, name, command);
+    if (app_entry_counts[category] >= MENU_MAX_ENTRIES) {
+        fprintf(stderr, "gnuchanwm: too many applications in %s menu\n",
+                APP_CATEGORY_NAMES[category]);
+        return;
+    }
+
+    MenuEntry *entry = &app_entries[category][app_entry_counts[category]++];
+    format_app_label(entry->label, sizeof(entry->label), name);
+    snprintf(entry->command, sizeof(entry->command), "%s", command);
+    entry->action = action_launch_program;
+    entry->keep_open = 0;
+}
+
+static void menu_read_desktop_file(const char *path) {
+    FILE *file = fopen(path, "r");
+    if (!file) {
+        return;
+    }
+
+    char name[MENU_NAME_LENGTH] = "";
+    char exec[MENU_COMMAND_LENGTH] = "";
+    char command[MENU_COMMAND_LENGTH] = "";
+    char categories[512] = "";
+    char type[32] = "";
+    int visible = 1;
+    int in_entry = 0;
+    char line[2048];
+
+    while (fgets(line, sizeof(line), file)) {
+        if (line[0] == '[') {
+            in_entry = strcmp(line, "[Desktop Entry]\n") == 0 ||
+                       strcmp(line, "[Desktop Entry]\r\n") == 0 ||
+                       strcmp(line, "[Desktop Entry]") == 0;
+            continue;
+        }
+        if (!in_entry || line[0] == '#' || line[0] == '\n') {
+            continue;
+        }
+        char *equals = strchr(line, '=');
+        if (!equals) {
+            continue;
+        }
+        *equals++ = '\0';
+        char *end = equals + strlen(equals);
+        while (end > equals && isspace((unsigned char)end[-1])) {
+            *--end = '\0';
+        }
+        while (isspace((unsigned char)*equals)) {
+            equals++;
+        }
+
+        if (!strcmp(line, "Name")) {
+            snprintf(name, sizeof(name), "%s", equals);
+        } else if (!strcmp(line, "Exec")) {
+            snprintf(exec, sizeof(exec), "%s", equals);
+        } else if (!strcmp(line, "Categories")) {
+            snprintf(categories, sizeof(categories), "%s", equals);
+        } else if (!strcmp(line, "Type")) {
+            snprintf(type, sizeof(type), "%s", equals);
+        } else if (!strcmp(line, "NoDisplay") ||
+                   !strcmp(line, "Hidden")) {
+            if (!strcasecmp(equals, "true")) {
+                visible = 0;
+            }
+        }
+    }
+    fclose(file);
+
+    if (visible && (!type[0] || !strcmp(type, "Application")) &&
+        desktop_is_gnuchan(name, exec)) {
+        desktop_exec_clean(exec, command, sizeof(command));
+        menu_add_app(name, command, categories);
+    }
+}
+
+static void menu_scan_applications(const char *data_directory) {
+    char directory[4096];
+    int written = snprintf(directory, sizeof(directory), "%s/applications",
+                           data_directory);
+    if (written < 0 || (size_t)written >= sizeof(directory)) {
+        return;
+    }
+    DIR *applications = opendir(directory);
+    if (!applications) {
+        return;
+    }
+
+    struct dirent *entry;
+    while ((entry = readdir(applications))) {
+        size_t length = strlen(entry->d_name);
+        if (length <= 8 || strcmp(entry->d_name + length - 8, ".desktop")) {
+            continue;
+        }
+        char path[4096];
+        written = snprintf(path, sizeof(path), "%s/%s", directory,
+                           entry->d_name);
+        if (written >= 0 && (size_t)written < sizeof(path)) {
+            menu_read_desktop_file(path);
+        }
+    }
+    closedir(applications);
+}
+
+static int menu_load_apps(void) {
+    memset(app_entry_counts, 0, sizeof(app_entry_counts));
+    menu_tab_count = 0;
+    menu_tabs[menu_tab_count++] = (MenuTab) {
+        "system", SYSTEM_ENTRIES,
+        (int)(sizeof(SYSTEM_ENTRIES) / sizeof(SYSTEM_ENTRIES[0]))
+    };
+
+    char user_data[4096];
+    const char *data_home = getenv("XDG_DATA_HOME");
+    if (!data_home || !data_home[0]) {
+        const char *home = getenv("HOME");
+        if (home && home[0]) {
+            snprintf(user_data, sizeof(user_data), "%s/.local/share", home);
+            data_home = user_data;
+        }
+    }
+    if (data_home && data_home[0]) {
+        menu_scan_applications(data_home);
+    }
+
+    const char *data_dirs = getenv("XDG_DATA_DIRS");
+    if (!data_dirs || !data_dirs[0]) {
+        data_dirs = "/usr/local/share:/usr/share";
+    }
+    const char *directory = data_dirs;
+    while (*directory) {
+        const char *end = strchr(directory, ':');
+        size_t length = end ? (size_t)(end - directory) : strlen(directory);
+        char path[4096];
+        if (length && length < sizeof(path)) {
+            memcpy(path, directory, length);
+            path[length] = '\0';
+            menu_scan_applications(path);
+        }
+        if (!end) {
+            break;
+        }
+        directory = end + 1;
+    }
+
+    for (int category = 0; category < MENU_APP_CATEGORY_COUNT; category++) {
+        int count = app_entry_counts[category];
+        if (!count) {
+            continue;
+        }
+        qsort(app_entries[category], (size_t)count, sizeof(MenuEntry),
+              compare_menu_entries);
+        menu_tabs[menu_tab_count++] = (MenuTab) {
+            APP_CATEGORY_NAMES[category], app_entries[category], count
+        };
+    }
+    return menu_tab_count;
+}
 
 /* The height of the row of page names.
  *
@@ -298,7 +735,7 @@ static const MenuTab MENU_TABS[] = {
  * know — the layout, the drawing and the hit test — asks here, so the three
  * cannot disagree about whether the row is there. */
 static int menu_tab_bar_height(void) {
-    return MENU_TAB_COUNT > 1 ? MENU_TAB_HEIGHT : 0;
+    return menu_tab_count > 1 ? MENU_TAB_HEIGHT : 0;
 }
 
 /* Lay the menu out for the active tab: where each tab name sits and where the
@@ -310,7 +747,7 @@ static void menu_layout(WmCore *core) {
     int tab_bar_height = menu_tab_bar_height();
 
     int x = MENU_PADDING;
-    for (int i = 0; i < MENU_TAB_COUNT; i++) {
+    for (int i = 0; i < menu_tab_count; i++) {
         if (tab_bar_height == 0) {
             /* No row is drawn, so no box is laid out: a box of zero size is
                what the hit test reads as "not a tab". */
@@ -320,7 +757,7 @@ static void menu_layout(WmCore *core) {
             tab_box[i].height = 0;
             continue;
         }
-        int width = wm_style_text_width(core->display, font, MENU_TABS[i].name)
+        int width = wm_style_text_width(core->display, font, menu_tabs[i].name)
                   + 2 * MENU_PADDING;
         tab_box[i].x = x;
         tab_box[i].y = inset;
@@ -330,7 +767,7 @@ static void menu_layout(WmCore *core) {
     }
     int tab_bar_width = x;
 
-    const MenuTab *tab = &MENU_TABS[menu_tab];
+    const MenuTab *tab = &menu_tabs[menu_tab];
     int body_width;
     int body_height;
     if (tab->count > 0) {
@@ -350,6 +787,14 @@ static void menu_layout(WmCore *core) {
                    + 3 * MENU_PADDING;
         body_height = MENU_ROW_HEIGHT;
     }
+    if (menu_status) {
+        int status_width =
+            wm_style_text_width(core->display, font, menu_status)
+            + 2 * MENU_PADDING;
+        if (status_width > body_width) {
+            body_width = status_width;
+        }
+    }
 
     menu_width = body_width;
     if (tab_bar_width + MENU_PADDING > menu_width) {
@@ -361,7 +806,8 @@ static void menu_layout(WmCore *core) {
     /* The body starts below the row of names, and the row is only there when
        there is more than one page: tab_bar_height is 0 for a single page, so
        the entries sit against the top edge and the menu is that much shorter. */
-    menu_height = tab_bar_height + MENU_PADDING + body_height + MENU_PADDING;
+    menu_height = tab_bar_height + MENU_PADDING + body_height + MENU_PADDING
+                + (menu_status ? MENU_STATUS_HEIGHT : 0);
 
     int rows = tab->count > 0 ? tab->count : 1;
     for (int i = 0; i < rows; i++) {
@@ -393,7 +839,7 @@ static void menu_draw(WmCore *core) {
        that case, and the loop would draw the one name against the top-left
        corner, over the entries it is supposed to sit above. */
     if (menu_tab_bar_height() > 0) {
-        for (int i = 0; i < MENU_TAB_COUNT; i++) {
+        for (int i = 0; i < menu_tab_count; i++) {
             int active = (i == menu_tab);
             int hovered = (menu_hover == i);
             if (active || hovered) {
@@ -408,12 +854,12 @@ static void menu_draw(WmCore *core) {
                          + (tab_box[i].height + ascent - descent) / 2;
             wm_style_text(display, core->screen, menu_window, font,
                           tab_box[i].x + MENU_PADDING, baseline,
-                          MENU_TABS[i].name,
+                          menu_tabs[i].name,
                           active ? core->style.text : core->style.text_muted);
         }
     }
 
-    const MenuTab *tab = &MENU_TABS[menu_tab];
+    const MenuTab *tab = &menu_tabs[menu_tab];
     if (tab->count == 0) {
         int baseline = entry_box[0].y
                      + (entry_box[0].height + ascent - descent) / 2;
@@ -422,7 +868,8 @@ static void menu_draw(WmCore *core) {
                       "(nothing here yet)", core->style.text_muted);
     } else {
         for (int i = 0; i < tab->count; i++) {
-            int hovered = (menu_hover == MENU_HOVER_ENTRY + i);
+            int hovered = (menu_hover == MENU_HOVER_ENTRY + i) ||
+                          (menu_selected == i);
             if (hovered) {
                 XSetForeground(display, gc, core->style.field);
                 XFillRectangle(display, menu_window, gc,
@@ -450,6 +897,17 @@ static void menu_draw(WmCore *core) {
         }
     }
 
+    if (menu_status) {
+        int status_y = menu_height - MENU_STATUS_HEIGHT;
+        XSetForeground(display, gc, core->style.panel_edge);
+        XDrawLine(display, menu_window, gc, MENU_PADDING, status_y,
+                  menu_width - MENU_PADDING, status_y);
+        wm_style_text(display, core->screen, menu_window, font,
+                      MENU_PADDING, status_y + (MENU_STATUS_HEIGHT + ascent
+                                                - descent) / 2,
+                      menu_status, core->style.text_muted);
+    }
+
     /* The edge, last so it sits over the fills. */
     XSetForeground(display, gc, core->style.accent);
     XDrawRectangle(display, menu_window, gc, 0, 0,
@@ -469,18 +927,19 @@ static void menu_close(WmCore *core) {
     XFlush(core->display);
     menu_open = 0;
     menu_hover = -1;
+    menu_selected = -1;
 }
 
 /* Which part of the menu a point is on: a tab index, MENU_HOVER_ENTRY + a row,
    or -1 for nothing. */
 static int menu_hit(int x, int y) {
-    for (int i = 0; i < MENU_TAB_COUNT; i++) {
+    for (int i = 0; i < menu_tab_count; i++) {
         if (inside(x, y, tab_box[i].x, tab_box[i].y,
                    tab_box[i].width, tab_box[i].height)) {
             return i;
         }
     }
-    const MenuTab *tab = &MENU_TABS[menu_tab];
+    const MenuTab *tab = &menu_tabs[menu_tab];
     for (int i = 0; i < tab->count; i++) {
         if (inside(x, y, entry_box[i].x, entry_box[i].y,
                    entry_box[i].width, entry_box[i].height)) {
@@ -524,6 +983,7 @@ static void menu_open_at(WmCore *core, int root_x, int root_y) {
                   GrabModeAsync, GrabModeAsync, CurrentTime);
     menu_open = 1;
     menu_hover = -1;
+    menu_selected = -1;
     menu_draw(core);
     if (status != GrabSuccess) {
         /* Up but unable to take the click: taking it down is better than
@@ -558,11 +1018,78 @@ static void menu_press(WmCore *core, XButtonEvent *event) {
         return;
     }
 
-    void (*action)(WmCore *) = MENU_TABS[menu_tab]
-                                   .entries[hit - MENU_HOVER_ENTRY].action;
-    menu_close(core);
+    const MenuEntry *entry = &menu_tabs[menu_tab]
+                                  .entries[hit - MENU_HOVER_ENTRY];
+    void (*action)(WmCore *, const char *) = entry->action;
+    if (!entry->keep_open) {
+        menu_close(core);
+    }
     if (action) {
-        action(core);
+        action(core, entry->command);
+    }
+}
+
+static void menu_key(WmCore *core, XKeyEvent *event) {
+    KeySym key = XLookupKeysym(event, 0);
+    const MenuTab *tab = &menu_tabs[menu_tab];
+    if (key == XK_Escape) {
+        menu_close(core);
+        return;
+    }
+    if (tab->count <= 0) {
+        return;
+    }
+    if (key == XK_Up || key == XK_Down) {
+        if (menu_selected < 0) {
+            menu_selected = key == XK_Up ? tab->count - 1 : 0;
+        } else if (key == XK_Up) {
+            menu_selected = (menu_selected + tab->count - 1) % tab->count;
+        } else {
+            menu_selected = (menu_selected + 1) % tab->count;
+        }
+        menu_hover = -1;
+        menu_draw(core);
+        return;
+    }
+    if ((key == XK_Return || key == XK_KP_Enter || key == XK_space) &&
+        menu_selected >= 0 && menu_selected < tab->count) {
+        const MenuEntry *entry = &tab->entries[menu_selected];
+        void (*action)(WmCore *, const char *) = entry->action;
+        if (!entry->keep_open) {
+            menu_close(core);
+        }
+        if (action) {
+            action(core, entry->command);
+        }
+    }
+}
+
+static void menu_tick(WmCore *core) {
+    if (power_request_pid <= 0) {
+        return;
+    }
+    int status = 0;
+    pid_t done = waitpid(power_request_pid, &status, WNOHANG);
+    if (done == 0) {
+        return;
+    }
+    if (done < 0) {
+        if (errno == EINTR) {
+            return;
+        }
+        perror("gnuchanwm: wait for power request");
+        power_request_pid = -1;
+        menu_set_status(core, "Power request failed; check system permissions");
+        return;
+    }
+    power_request_pid = -1;
+    if (WIFEXITED(status) && WEXITSTATUS(status) == 0) {
+        menu_set_status(core, "Power request sent");
+    } else {
+        fprintf(stderr,
+                "gnuchanwm: power request denied or unavailable; "
+                "check logind and polkit\n");
+        menu_set_status(core, "Request failed; check logind and polkit");
     }
 }
 
@@ -583,7 +1110,8 @@ static int menu_init(WmCore *core) {
         return -1;
     }
     menu_open = 0;
-    menu_tab = 0;
+    menu_load_apps();
+    menu_tab = menu_tab_count > 1 ? 1 : 0;
     menu_hover = -1;
     return 0;
 }
@@ -627,13 +1155,8 @@ static void menu_event(WmCore *core, XEvent *event) {
         break;
 
     case KeyPress:
-        /* Escape takes it down. The keyboard is grabbed for exactly this, so
-           the key is the menu's only while the menu is up; any other key is
-           ignored rather than acted on, because a menu is not a text field and
-           swallowing keys it does not use would make it a keyboard trap. */
-        if (menu_open &&
-            XLookupKeysym(&event->xkey, 0) == XK_Escape) {
-            menu_close(core);
+        if (menu_open) {
+            menu_key(core, &event->xkey);
         }
         break;
 
@@ -642,6 +1165,7 @@ static void menu_event(WmCore *core, XEvent *event) {
             int hit = menu_hit(event->xmotion.x, event->xmotion.y);
             if (hit != menu_hover) {
                 menu_hover = hit;
+                menu_selected = -1;
                 menu_draw(core);
             }
         }
@@ -681,5 +1205,7 @@ const WmModule wm_menu_module = {
     .name = "menu",
     .init = menu_init,
     .event = menu_event,
+    .tick = menu_tick,
+    .interval_ms = 1000,
     .cleanup = menu_cleanup,
 };

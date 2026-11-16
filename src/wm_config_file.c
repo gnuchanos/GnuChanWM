@@ -1061,7 +1061,7 @@ void wm_config_defaults(WmConfig *config) {
 
     config->mouse_left = WM_MOUSE_SELECT;
     config->mouse_right = WM_MOUSE_MENU;
-    config->mouse_middle = WM_MOUSE_PASTE;
+    config->mouse_middle = WM_MOUSE_NONE;
     config->mouse_scroll_up = WM_MOUSE_SCROLL_UP;
     config->mouse_scroll_down = WM_MOUSE_SCROLL_DOWN;
 

@@ -32,6 +32,7 @@
 
 #include "wm_config_parser.h"
 #include "wm_core.h"
+#include "wm_desktop.h"
 #include "wm_frame.h"
 #include "wm_spawn.h"
 #include "wm_theme.h"
@@ -354,6 +355,12 @@ void wm_config_apply(WmCore *core) {
         core->style.border_width = core->config.border_width;
     }
 
+    /* The bars are part of the workarea, and the workarea is what every
+       placement and maximise reads. Recomputing it before the frames are put
+       back together means a script that moved or resized a bar reaches the
+       windows already open, and _NET_WORKAREA updates with it. */
+    core_publish_workarea(core);
+
     /* The border width is a number every open frame's geometry is computed
        from, so a script that changed it has to reach the windows that are
        already open. wm_frame_apply_border() puts each frame back together at
@@ -377,6 +384,12 @@ void wm_config_apply(WmCore *core) {
        desktop keeps the theme the session started with. wm_theme_apply() is
        the whole of that, and it is the same call the module's init makes. */
     wm_theme_apply(core);
+
+    /* The root window cursor is the desktop's own pointer. It was set once at
+       startup, but a theme or cursor-size change must reach the root too: a
+       reload that updated XCURSOR_THEME/XCURSOR_SIZE without redefining the
+       root cursor left the desktop showing the old pointer. */
+    wm_desktop_refresh_cursor(core);
 
     /* The touchpad settings are pushed into the running X server again when
        they change. wm_input.c applies them at start, but a script whose
@@ -524,7 +537,7 @@ void wm_config_show_message(WmCore *core, const char *title,
     if (error_window == None) {
         return;
     }
-    XStoreName(core->display, error_window, "GnuChanWM");
+    XStoreName(core->display, error_window, "GnuChan WM");
     XMapRaised(core->display, error_window);
     XFlush(core->display);
     config_draw_error(core);

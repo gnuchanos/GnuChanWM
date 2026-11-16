@@ -103,21 +103,29 @@ int wm_style_text_width(Display *display, XftFont *font, const char *text) {
 
 void wm_style_text(Display *display, int screen, Drawable target, XftFont *font,
                    int x, int baseline, const char *text, unsigned long colour) {
-    if (!display || !font || !text || !*text) {
+    wm_style_text_visual(display, DefaultVisual(display, screen),
+                         DefaultColormap(display, screen),
+                         target, font, x, baseline, text, colour);
+}
+
+void wm_style_text_visual(Display *display, Visual *visual, Colormap cmap,
+                          Drawable target, XftFont *font, int x, int baseline,
+                          const char *text, unsigned long colour) {
+    if (!display || !visual || cmap == None || !font || !text || !*text) {
         return;
     }
-
-    Colormap cmap = DefaultColormap(display, screen);
-    Visual *visual = DefaultVisual(display, screen);
 
     /* The palette is allocated as XLIB colours, because that is what a
        Colormap knows; Xft draws through a render colour, so the pixel has to
        be asked which red, green and blue it stands for before it can be
        drawn. The colour is allocated per call and released before returning,
-       because it is the caller's pixel and not ours to keep. */
+       because it is the caller's pixel and not ours to keep. The pixel comes
+       from the screen's default colormap in every case, even when the target
+       uses another one, because that is where the style's palette lives. */
+    Colormap palette = DefaultColormap(display, DefaultScreen(display));
     XColor xcolor;
     xcolor.pixel = colour;
-    XQueryColor(display, cmap, &xcolor);
+    XQueryColor(display, palette, &xcolor);
 
     XRenderColor render;
     render.red = xcolor.red;
