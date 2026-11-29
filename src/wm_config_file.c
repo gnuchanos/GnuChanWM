@@ -140,6 +140,15 @@ static const char *const SEPARATOR_COLOUR_NAMES[] = {
 #define SEPARATOR_COLOUR_NAME_COUNT \
     ((int)(sizeof(SEPARATOR_COLOUR_NAMES) / sizeof(SEPARATOR_COLOUR_NAMES[0])))
 
+/* A widget's mark is written `symbol` in some scripts and `Symbol` in the
+   bar editor's saved config. Both name the same cell/separator string; the
+   editor would otherwise save a symbol the manager never reads back. */
+static const char *const SYMBOL_NAMES[] = {
+    "symbol", "Symbol",
+};
+#define SYMBOL_NAME_COUNT \
+    ((int)(sizeof(SYMBOL_NAMES) / sizeof(SYMBOL_NAMES[0])))
+
 /* --- widgets -------------------------------------------------------------- */
 
 /* One widget out of a gcl_Widgets.X(...) call. The widget's kind is the call's
@@ -161,6 +170,8 @@ static int widget_from_call(const Script *script, const WmStatement *call,
         widget->kind = WM_WIDGET_TEXT_BOX;
     } else if (strcmp(kind_name, "Clock") == 0) {
         widget->kind = WM_WIDGET_CLOCK;
+    } else if (strcmp(kind_name, "SystemMonitor") == 0) {
+        widget->kind = WM_WIDGET_SYSTEM_MONITOR;
     } else {
         /* A widget this build does not draw. Reported, not fatal: the rest of
            the bar still appears, which is the difference between a missing
@@ -225,7 +236,7 @@ static int widget_from_call(const Script *script, const WmStatement *call,
     widget->gap = wm_config_value_number(
         wm_config_argument(call, "Gap"), 0);
 
-    argument = wm_config_argument(call, "symbol");
+    argument = first_argument(call, SYMBOL_NAMES, SYMBOL_NAME_COUNT);
     value_text(script, argument, text, sizeof(text));
     copy_text(widget->symbol, sizeof(widget->symbol), text);
 
@@ -313,7 +324,7 @@ static void bar_defaults(WmBar *bar) {
     bar->y = -1;
     copy_text(bar->position, sizeof(bar->position), "top");
     copy_text(bar->pose, sizeof(bar->pose), "horizontal");
-    copy_text(bar->background, sizeof(bar->background), "#27022b");
+    copy_text(bar->background, sizeof(bar->background), "#1a0b2e");
 }
 
 /* gcl_BAR.call(Position=..., Size=..., BackgroundColor=..., Vsync=...,
@@ -325,13 +336,44 @@ static void bar_defaults(WmBar *bar) {
  * a ceiling (WM_CONFIG_MAX_BARS), because each bar is a window and a set of
  * widgets drawn on a timer, and a call past the ceiling is reported and
  * dropped rather than growing the array without end. */
+/* Two labels written back to back used to read as one — most visibly a
+   SystemMonitor saved straight after the Clock. A fixed Space is the bar's own
+   separator, so give each pair a little room without inventing a widget kind. */
+static int bar_is_label(int kind) {
+    return kind == WM_WIDGET_TEXT_BOX || kind == WM_WIDGET_CLOCK ||
+           kind == WM_WIDGET_SYSTEM_MONITOR;
+}
+
+static void bar_ensure_gaps(WmBar *bar) {
+    for (int i = 1; i < bar->widget_count &&
+                    bar->widget_count < WM_CONFIG_MAX_WIDGETS; ) {
+        if (bar_is_label(bar->widgets[i - 1].kind) &&
+            bar_is_label(bar->widgets[i].kind)) {
+            for (int j = bar->widget_count; j > i; j--) {
+                bar->widgets[j] = bar->widgets[j - 1];
+            }
+            WmWidget *gap = &bar->widgets[i];
+            memset(gap, 0, sizeof(*gap));
+            gap->kind = WM_WIDGET_EMPTY_SPACE;
+            gap->expanding = 0;
+            gap->horizontal = 8;
+            gap->font_size = 12;
+            bar->widget_count++;
+            i += 2;
+        } else {
+            i++;
+        }
+    }
+}
+
 static void set_bar(const Script *script, WmConfig *config,
                     const WmStatement *statement) {
     if (config->bar_count >= WM_CONFIG_MAX_BARS) {
         fprintf(stderr, "gnuchanwm: config: too many bars, one ignored\n");
         return;
     }
-    WmBar *bar = &config->bars[config->bar_count];
+    int target = config->bar_count;
+    WmBar *bar = &config->bars[target];
     bar_defaults(bar);
     char text[WM_CONFIG_TEXT_LENGTH];
 
@@ -365,7 +407,11 @@ static void set_bar(const Script *script, WmConfig *config,
     bar->x = wm_config_value_number(wm_config_argument(statement, "X"), -1);
     bar->y = wm_config_value_number(wm_config_argument(statement, "Y"), -1);
 
-    value_text(script, wm_config_argument(statement, "pose"),
+    /* The shipped script spells this `pose` but the bar editor writes `Pose`.
+       Reading one and not the other turned a saved vertical bar back into a
+       horizontal one on the next launch. */
+    static const char *const POSE_NAMES[] = { "pose", "Pose" };
+    value_text(script, first_argument(statement, POSE_NAMES, 2),
                text, sizeof(text));
     if (text[0]) {
         copy_text(bar->pose, sizeof(bar->pose), text);
@@ -421,10 +467,30 @@ static void set_bar(const Script *script, WmConfig *config,
     }
 
     set_bar_widgets(script, bar, wm_config_argument(statement, "Widgets"));
+    bar_ensure_gaps(bar);
 
-    /* The bar is only counted once it is finished, so a call that fails the
-       ceiling check above never leaves a half-written bar in the array. */
-    config->bar_count++;
+    /* An older editor appended a second copy of the bar instead of replacing
+       the first, so saved configs can hold two identical bars on the same edge
+       with their widgets drawn over each other. Treat a repeated geometry as
+       another definition of the same bar: the last call wins, and only one
+       window is put on that edge. A different edge is still a separate bar. */
+    for (int i = 0; i < config->bar_count; i++) {
+        const WmBar *old = &config->bars[i];
+        if (old->size == bar->size && old->x == bar->x && old->y == bar->y &&
+            strcmp(old->pose, bar->pose) == 0 &&
+            strcmp(old->position, bar->position) == 0) {
+            target = i;
+            break;
+        }
+    }
+    if (target < config->bar_count) {
+        config->bars[target] = *bar;
+        memset(bar, 0, sizeof(*bar));
+    } else {
+        /* The bar is only counted once it is finished, so a call that fails
+           the ceiling check above never leaves a half-written bar in the array. */
+        config->bar_count++;
+    }
 }
 
 /* --- the other statements ------------------------------------------------- */
@@ -475,6 +541,72 @@ static void set_switcher_colour(const Script *script, WmConfig *config,
     }
     value_text(script, &statement->value, text, sizeof(text));
     copy_text(destination, WM_CONFIG_TEXT_LENGTH, text);
+}
+
+/* gcl_Compositor.<name> = ... — built-in compositor settings.
+ *
+ * Primary path is GnuChanWM's own compositor; external compositors (picom)
+ * are optional and detected at runtime via _NET_WM_CM_Sn. */
+static void set_compositor_setting(const Script *script, WmConfig *config,
+                                   const WmStatement *statement) {
+    const char *dot = strchr(statement->target, '.');
+    const char *name = dot ? dot + 1 : "";
+    char text[WM_CONFIG_TEXT_LENGTH];
+    text[0] = '\0';
+
+    if (strcmp(name, "enabled") == 0) {
+        config->compositor_enabled =
+            wm_config_value_bool(&statement->value, config->compositor_enabled);
+        return;
+    }
+    if (strcmp(name, "vsync") == 0) {
+        config->compositor_vsync =
+            wm_config_value_bool(&statement->value, config->compositor_vsync);
+        return;
+    }
+    if (strcmp(name, "blur") == 0) {
+        config->compositor_blur =
+            wm_config_value_bool(&statement->value, config->compositor_blur);
+        return;
+    }
+    if (strcmp(name, "animations") == 0) {
+        config->compositor_animations =
+            wm_config_value_bool(&statement->value, config->compositor_animations);
+        return;
+    }
+    if (strcmp(name, "shadow") == 0) {
+        config->compositor_shadow =
+            wm_config_value_bool(&statement->value, config->compositor_shadow);
+        return;
+    }
+    if (strcmp(name, "animation_duration") == 0) {
+        int ms = wm_config_value_number(&statement->value,
+                                        config->compositor_animation_duration);
+        if (ms < 0) ms = 0;
+        if (ms > 5000) ms = 5000;
+        config->compositor_animation_duration = ms;
+        return;
+    }
+    if (strcmp(name, "backend") == 0) {
+        value_text(script, &statement->value, text, sizeof(text));
+        if (strcmp(text, "xrender") == 0 || strcmp(text, "XRender") == 0) {
+            config->compositor_backend = WM_COMPOSITOR_BACKEND_XRENDER;
+        } else if (strcmp(text, "glx") == 0 || strcmp(text, "GLX") == 0 ||
+                   strcmp(text, "opengl") == 0 || strcmp(text, "OpenGL") == 0) {
+            config->compositor_backend = WM_COMPOSITOR_BACKEND_GLX;
+        } else if (strcmp(text, "auto") == 0 || strcmp(text, "Auto") == 0) {
+            config->compositor_backend = WM_COMPOSITOR_BACKEND_AUTO;
+        } else {
+            fprintf(stderr,
+                    "gnuchanwm: config: unknown compositor backend '%s' "
+                    "(use auto, xrender, glx)\n", text);
+        }
+        return;
+    }
+
+    fprintf(stderr,
+            "gnuchanwm: config: gcl_Compositor.%s is not a known setting\n",
+            name);
 }
 
 static void set_border_colours(WmConfig *config, const WmStatement *statement) {
@@ -937,7 +1069,7 @@ static void walk(Script *script, WmConfig *config,
             } else if (strcmp(statement->target,
                               "gcl_Window.background_color") == 0) {
                 /* The flat desktop colour, written the same way:
-                   `gcl_Window.background_color = "#27022b"`. It is what the
+                   `gcl_Window.background_color = "#1a0b2e"`. It is what the
                    desktop is painted in when no wallpaper is named — or when
                    the one named cannot be read — so commenting the picture out
                    is all it takes to fall back to this colour. */
@@ -950,6 +1082,8 @@ static void walk(Script *script, WmConfig *config,
                    describe one surface, and there is no list of arguments to
                    give them. See set_switcher_colour(). */
                 set_switcher_colour(script, config, statement);
+            } else if (strncmp(statement->target, "gcl_Compositor.", 15) == 0) {
+                set_compositor_setting(script, config, statement);
             }
             remember_assignment(script, statement);
             continue;
@@ -1085,15 +1219,24 @@ void wm_config_defaults(WmConfig *config) {
     config->idle_screensaver = 1;
     config->idle_lockscreen = 0;
 
+    /* Full compositor is experimental; keep off by default until stable. */
+    config->compositor_enabled = 0;
+    config->compositor_backend = WM_COMPOSITOR_BACKEND_AUTO;
+    config->compositor_vsync = 1;
+    config->compositor_blur = 0;
+    config->compositor_animations = 1;
+    config->compositor_animation_duration = 150;
+    config->compositor_shadow = 0;
+
     /* The bar the shipped script asks for, so a machine with no script still
        has a bar rather than an empty edge. It is one bar, the first of the
        array, and it is filled the same way the script's own call fills one. */
     config->bar_count = 1;
     WmBar *bar = &config->bars[0];
     bar_defaults(bar);
-    bar_default_widget(bar, WM_WIDGET_CURRENT_LAYOUT, "#53055c", "#f069ff");
-    bar_default_widget(bar, WM_WIDGET_EMPTY_SPACE, "#940da3", "#f069ff");
-    bar_default_widget(bar, WM_WIDGET_CLOCK, "#53055c", "#f069ff");
+    bar_default_widget(bar, WM_WIDGET_CURRENT_LAYOUT, "#241033", "#c77dff");
+    bar_default_widget(bar, WM_WIDGET_EMPTY_SPACE, "#7b2cbf", "#c77dff");
+    bar_default_widget(bar, WM_WIDGET_CLOCK, "#241033", "#c77dff");
 }
 
 char *wm_config_path(char *buffer, unsigned int size) {
@@ -1241,6 +1384,14 @@ int wm_config_load(WmConfig *config, const char *path) {
                      "GnuChanScreenShoot --capture") == 0 ||
               strcmp(binding->command,
                      "GnuChanScreenShoot --once") == 0)) ||
+            (binding->modifiers == (Mod1Mask | ShiftMask) &&
+             strcmp(binding->key, "p") == 0 &&
+             (strcmp(binding->command,
+                     "GnuChanScreenShoot --capture") == 0 ||
+              strcmp(binding->command,
+                     "GnuChanScreenShoot --once") == 0 ||
+              strcmp(binding->command,
+                     "GnuChanScreenShoot --region") == 0)) ||
             (binding->modifiers == 0 &&
              strcmp(binding->key, "Print") == 0 &&
              strcmp(binding->command,
@@ -1296,6 +1447,53 @@ int wm_config_load(WmConfig *config, const char *path) {
         parsed.workspace_count = 1;
     }
 
+    /* Centralized GnuChanSettings ThemeColor override */
+    {
+        typedef struct { const char *name; const char *bg; const char *panel; const char *edge; const char *text; const char *muted; const char *accent; } P;
+        static const P presets[] = {
+            {"Purple","#1a0b2e","#241033","#7b2cbf","#e0c3fc","#9d7bba","#c77dff"},
+            {"Black","#101010","#202020","#666666","#f5f5f5","#b8b8b8","#c4c4c4"},
+            {"White","#ffffff","#e8e8e8","#666666","#171717","#5a5a5a","#414141"},
+            {"Gray","#101010","#202020","#666666","#f5f5f5","#b8b8b8","#a0a0a0"},
+            {"Blue","#161e27","#27323f","#5e82aa","#ebf0f5","#a4b4c6","#55a5ff"},
+            {"Green","#17231a","#28382c","#61966f","#ebf2ed","#a5bdab","#5bd27a"},
+            {"Orange","#271e16","#3f3127","#aa7e5d","#f5efeb","#c6b2a3","#ff9c52"},
+            {"Yellow","#252214","#3b3623","#a09053","#f4f2e9","#c1ba9f","#e7c43c"},
+            {"Red","#27181a","#3f292c","#aa666e","#f5eced","#c6a7ab","#ff6678"},
+            {"Pink","#271a20","#3f2c35","#aa6e8a","#f5edf1","#c6abb7","#ff78b7"},
+        };
+        char sys[1024]; const char *xdg=getenv("XDG_CONFIG_HOME"), *home=getenv("HOME");
+        if(xdg&&*xdg) snprintf(sys,sizeof(sys),"%s/GnuChanSettings/system.conf",xdg);
+        else if(home&&*home) snprintf(sys,sizeof(sys),"%s/.config/GnuChanSettings/system.conf",home);
+        else sys[0]='\0';
+        FILE *f = sys[0]?fopen(sys,"r"):NULL; char name[64]="Purple";
+        if(f){ char line[512]; while(fgets(line,sizeof(line),f)){ char *q=line; while(*q==' '||*q=='\t')q++; if(strncmp(q,"ThemeColor",10)!=0) continue; char *eq=strchr(q,'='); if(!eq) continue; char *v=eq+1; while(*v==' '||*v=='\t'||*v=='"'||*v=='\'')v++; size_t n=strcspn(v," \t\r\n\"'#;,"); if(n>0&&n<sizeof(name)){memcpy(name,v,n);name[n]='\0';} break; } fclose(f); }
+        const P *pr=&presets[0]; for(size_t i=0;i<sizeof(presets)/sizeof(presets[0]);i++) if(strcmp(presets[i].name,name)==0){pr=&presets[i];break;}
+        snprintf(parsed.active_border,sizeof(parsed.active_border),"%s",pr->accent);
+        snprintf(parsed.inactive_border,sizeof(parsed.inactive_border),"%s",pr->edge);
+        snprintf(parsed.moved_border,sizeof(parsed.moved_border),"%s",pr->accent);
+        snprintf(parsed.switcher_background,sizeof(parsed.switcher_background),"%s",pr->bg);
+        snprintf(parsed.switcher_panel,sizeof(parsed.switcher_panel),"%s",pr->panel);
+        snprintf(parsed.switcher_cell_border,sizeof(parsed.switcher_cell_border),"%s",pr->edge);
+        snprintf(parsed.switcher_select_border,sizeof(parsed.switcher_select_border),"%s",pr->accent);
+        snprintf(parsed.switcher_text,sizeof(parsed.switcher_text),"%s",pr->text);
+        snprintf(parsed.switcher_select_text,sizeof(parsed.switcher_select_text),"%s",pr->accent);
+        snprintf(parsed.switcher_field,sizeof(parsed.switcher_field),"%s",pr->panel);
+        for(int b=0;b<parsed.bar_count;b++){ WmBar *bar=&parsed.bars[b];
+            snprintf(bar->background,sizeof(bar->background),"%s",pr->bg);
+            for(int w=0;w<bar->widget_count;w++){ WmWidget *wg=&bar->widgets[w];
+                const char *wbg = pr->panel;
+                const char *wfg = pr->text;
+                if (wg->kind == WM_WIDGET_CURRENT_LAYOUT) { wbg = pr->panel; wfg = pr->muted; }
+                else if (wg->kind == WM_WIDGET_EMPTY_SPACE) { wbg = pr->edge; wfg = pr->edge; }
+                else if (wg->kind == WM_WIDGET_CLOCK) { wbg = pr->panel; wfg = pr->accent; }
+                else if (wg->kind == WM_WIDGET_TEXT_BOX) { wbg = pr->panel; wfg = pr->accent; }
+                else if (wg->kind == WM_WIDGET_GROUP_BOX) { wbg = pr->panel; wfg = pr->accent; }
+                snprintf(wg->background,sizeof(wg->background),"%s",wbg);
+                snprintf(wg->foreground,sizeof(wg->foreground),"%s",wfg);
+            }
+        }
+    }
     *config = parsed;
     return 0;
 }

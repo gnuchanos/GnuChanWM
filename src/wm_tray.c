@@ -110,6 +110,23 @@ static Colormap tray_colormap = None;
    wm_tray_place(). */
 static long tray_orientation = 0;
 
+/* The group box's separator mark and its colour. These are set by the bar
+   before it asks how much room the tray takes, and read again when the icons
+   are laid out and the marks are painted into the gaps. */
+static char tray_sep_mark[WM_CONFIG_TEXT_LENGTH] = "";
+static char tray_sep_colour[WM_CONFIG_TEXT_LENGTH] = "";
+static char tray_sep_foreground[WM_CONFIG_TEXT_LENGTH] = "";
+
+void wm_tray_set_separator(WmCore *core, const char *mark,
+                           const char *colour, const char *foreground) {
+    (void)core;
+    snprintf(tray_sep_mark, sizeof(tray_sep_mark), "%s", mark ? mark : "");
+    snprintf(tray_sep_colour, sizeof(tray_sep_colour), "%s",
+             colour ? colour : "");
+    snprintf(tray_sep_foreground, sizeof(tray_sep_foreground), "%s",
+             foreground ? foreground : "");
+}
+
 /* --- the dock window ------------------------------------------------------ */
 
 /* A dock and the colormap it was made with. A pair rather than two globals
@@ -410,13 +427,28 @@ static int tray_icon_side(int thickness) {
     return side;
 }
 
+/* A separator needs more than the two-pixel breathing gap: it is a character
+   that has to be readable between two icons. The same function feeds the
+   measuring pass and the layout, so the cell reserved on the bar and the room
+   the icons actually take can never disagree. */
+static int tray_sep_width(WmCore *core) {
+    if (!tray_sep_mark[0] || !core || !core->style.font) {
+        return 0;
+    }
+    return wm_style_text_width(core->display, core->style.font, tray_sep_mark);
+}
+
+static int tray_gap(WmCore *core) {
+    int mark = tray_sep_width(core);
+    return mark > 0 ? mark + 4 : WM_TRAY_GAP;
+}
+
 int wm_tray_extent(WmCore *core, int thickness) {
     int side = tray_icon_side(thickness);
-    (void)core;
     if (tray_icon_count <= 0) {
         return 0;
     }
-    return tray_icon_count * side + (tray_icon_count - 1) * WM_TRAY_GAP;
+    return tray_icon_count * side + (tray_icon_count - 1) * tray_gap(core);
 }
 
 /* Put every icon inside the dock, in a row along the bar's own axis. The
@@ -425,6 +457,7 @@ int wm_tray_extent(WmCore *core, int thickness) {
 static void tray_layout(WmCore *core, int vertical, int width, int height,
                         int thickness) {
     int side = tray_icon_side(thickness);
+    int gap = tray_gap(core);
     int cursor = 0;
 
     for (int i = 0; i < tray_icon_count; i++) {
@@ -436,8 +469,50 @@ static void tray_layout(WmCore *core, int vertical, int width, int height,
             XMoveResizeWindow(core->display, icon, cursor, (height - side) / 2,
                               (unsigned int)side, (unsigned int)side);
         }
-        cursor += side + WM_TRAY_GAP;
+        cursor += side + gap;
         XMapWindow(core->display, icon);
+    }
+}
+
+/* Draw the separator in the gap after every icon but the last. The dock is
+   the root's child and can be at another depth, so the text goes through the
+   visual/colormap pair the dock was made with, not the screen's default. */
+static void tray_draw_separators(WmCore *core, int vertical, int width,
+                                 int height, int thickness) {
+    if (!tray_sep_mark[0] || tray_icon_count < 2 || !core) {
+        return;
+    }
+    if (tray_window == None || tray_visual == NULL || tray_colormap == None) {
+        return;
+    }
+    XftFont *font = core->style.font;
+    if (!font) {
+        return;
+    }
+    int side = tray_icon_side(thickness);
+    int gap = tray_gap(core);
+    int mark_w = wm_style_text_width(core->display, font, tray_sep_mark);
+    unsigned long fallback = wm_style_colour(core->display, core->screen,
+                                             tray_sep_foreground,
+                                             core->style.text);
+    unsigned long colour = wm_style_colour(core->display, core->screen,
+                                           tray_sep_colour, fallback);
+    int baseline_pad = font->ascent - font->descent;
+    int cursor = side;
+
+    for (int i = 0; i + 1 < tray_icon_count; i++) {
+        if (vertical) {
+            int baseline = cursor + (gap + baseline_pad) / 2;
+            wm_style_text_visual(core->display, tray_visual, tray_colormap,
+                                 tray_window, font, (width - mark_w) / 2,
+                                 baseline, tray_sep_mark, colour);
+        } else {
+            int baseline = (height + baseline_pad) / 2;
+            wm_style_text_visual(core->display, tray_visual, tray_colormap,
+                                 tray_window, font, cursor + (gap - mark_w) / 2,
+                                 baseline, tray_sep_mark, colour);
+        }
+        cursor += side + gap;
     }
 }
 
@@ -492,6 +567,7 @@ void wm_tray_place(WmCore *core, Window bar, int vertical, int x, int y,
     XMapWindow(core->display, tray_window);
 
     tray_layout(core, vertical, width, height, vertical ? width : height);
+    tray_draw_separators(core, vertical, width, height, vertical ? width : height);
     tray_placed = 1;
 
     /* And over the switcher's overlay only if that is not up: the tray

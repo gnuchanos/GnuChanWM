@@ -157,6 +157,16 @@ typedef struct WmFrame {
     int maximized;       /* 1 while the client fills the screen              */
     int workspace;       /* which desktop this window is on (wm_workspace.h) */
 
+    /* 1 while the window is on every workspace (_NET_WM_DESKTOP 0xFFFFFFFF).
+       Sticky windows are always shown in place on the current workspace. */
+    int sticky;
+
+    /* 1 while the frame is temporarily moved off-screen because it belongs to
+       another workspace. The frame stays mapped so screen-capture tools (OBS
+       Xcomposite capture, etc.) can still see it; only its position is moved
+       away from the visible desktop until the user switches back. */
+    int ws_hidden;
+
     /* 1 while the window is drawn in the "just moved" border colour — set by
        wm_workspace_move() when Super+Shift+N sends the window to another desk,
        and cleared by wm_focus_set() the next time the window is focused.
@@ -189,7 +199,7 @@ typedef struct WmFrame {
     int natural_height;
 
     /* 1 while the client's content is drawn scaled into the frame rather than
-       by the client itself — see wm_compositor.h. While it is set the client
+       by the client itself. While it is set the client
        is NOT resized to the frame and is not told it was, because the whole
        point is that it goes on drawing at its own size; only the picture of
        it is fitted to the frame. */

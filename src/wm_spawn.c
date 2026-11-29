@@ -19,6 +19,7 @@
  * the script's own reader uses — quotes group, a backslash escapes — so a
  * command written in the settings file is read the way it was written.
  */
+#include <dirent.h>
 #include <errno.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -321,6 +322,54 @@ static int command_line_split(const char *command, CommandLine *line) {
     }
     line->argv[line->argc] = NULL;
     return 0;
+}
+
+static const char *path_basename(const char *path) {
+    if (!path) return "";
+    const char *b = strrchr(path, '/');
+    return b ? b + 1 : path;
+}
+
+int wm_program_running(const char *program) {
+    const char *name = path_basename(program);
+    if (!name || !*name) return 0;
+    DIR *dir = opendir("/proc");
+    if (!dir) return 0;
+    struct dirent *de;
+    int running = 0;
+    pid_t self = getpid();
+    while ((de = readdir(dir)) != NULL) {
+        char *end = NULL;
+        long pid = strtol(de->d_name, &end, 10);
+        if (!end || *end || pid <= 0 || (pid_t)pid == self) continue;
+        char commpath[64];
+        snprintf(commpath, sizeof(commpath), "/proc/%ld/comm", pid);
+        FILE *f = fopen(commpath, "r");
+        if (!f) continue;
+        char comm[256] = "";
+        if (fgets(comm, sizeof(comm), f)) {
+            size_t n = strlen(comm);
+            while (n > 0 && (comm[n-1] == '\n' || comm[n-1] == '\r')) comm[--n] = '\0';
+            if (strcmp(comm, name) == 0) running = 1;
+        }
+        fclose(f);
+        if (running) break;
+    }
+    closedir(dir);
+    return running;
+}
+
+int wm_spawn_command_once(const char *command) {
+    CommandLine line;
+    if (command_line_split(command, &line) != 0) return -1;
+    if (line.argc == 0) { command_line_release(&line); return -1; }
+    if (wm_program_running(line.argv[0])) {
+        command_line_release(&line);
+        return 0;
+    }
+    int result = wm_spawn(line.argv[0], line.argv);
+    command_line_release(&line);
+    return result;
 }
 
 int wm_spawn_command(const char *command) {

@@ -26,7 +26,6 @@
 #include <string.h>
 
 #include "wm_core.h"
-#include "wm_compositor.h"
 #include "wm_frame.h"
 #include "wm_frame_geometry.h"
 
@@ -240,22 +239,6 @@ void wm_frame_draw(WmCore *core, WmFrame *frame) {
                        (unsigned int)WM_TITLE_HEIGHT,
                        (unsigned int)frame->client_width,
                        (unsigned int)frame->client_height);
-    }
-
-    /* The window's content, when it is being drawn scaled. It goes over the
-       border band exactly where the client sits — the same rectangle
-       frame_apply() puts the client in — so the picture and the border agree
-       about where the window is. When the compositor has nothing to draw the
-       band is left showing, which is the frame's own colour rather than a
-       hole.
-
-       This is here and not in the XCopyArea below because the copy is of the
-       buffer onto the window: the content has to be in the buffer to be
-       copied, and this is where the buffer is filled. */
-    if (frame->scaled) {
-        wm_compositor_draw(core, frame->client, target,
-                           frame->border, WM_TITLE_HEIGHT,
-                           frame->client_width, frame->client_height);
     }
 
     /* The bar. */

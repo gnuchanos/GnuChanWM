@@ -150,6 +150,16 @@ static volatile sig_atomic_t claim_refused = 0;
  * is recorded rather than acted on here, because a handler must not end the
  * process; wm_core_init() reads the flag and stops. */
 static int core_x_error(Display *display, XErrorEvent *error) {
+    if (error->error_code == BadAccess && claim_open) {
+        claim_refused = 1;
+        return 0;
+    }
+    /* Common harmless races during compositor/window teardown. */
+    if (error->error_code == BadWindow ||
+        error->error_code == BadPixmap || error->error_code == BadDrawable ||
+        error->request_code == 132 || error->request_code == 144) {
+        return 0;
+    }
     char text[256];
     text[0] = '\0';
     XGetErrorText(display, error->error_code, text, sizeof(text));
@@ -157,9 +167,6 @@ static int core_x_error(Display *display, XErrorEvent *error) {
             "gnuchanwm: X error: %s (request %d.%d, resource 0x%lx)\n",
             text, error->request_code, error->minor_code,
             (unsigned long)error->resourceid);
-    if (error->error_code == BadAccess && claim_open) {
-        claim_refused = 1;
-    }
     return 0;
 }
 
@@ -422,6 +429,7 @@ static void core_publish_supported(WmCore *core) {
            would not answer. */
         core->net_wm_state,
         core->net_wm_state_fullscreen,
+        core->net_wm_state_focused,
         /* The desktop set, so a pager or dock knows the manager answers
            _NET_CURRENT_DESKTOP and _NET_WM_DESKTOP. */
         core->net_current_desktop,
@@ -558,6 +566,8 @@ int wm_core_init(WmCore *core) {
     core->net_wm_state = wm_atom(core, "_NET_WM_STATE");
     core->net_wm_state_fullscreen =
         wm_atom(core, "_NET_WM_STATE_FULLSCREEN");
+    core->net_wm_state_focused =
+        wm_atom(core, "_NET_WM_STATE_FOCUSED");
     core->net_workarea = wm_atom(core, "_NET_WORKAREA");
     core->net_wm_strut = wm_atom(core, "_NET_WM_STRUT");
     core->net_wm_strut_partial = wm_atom(core, "_NET_WM_STRUT_PARTIAL");

@@ -63,44 +63,56 @@ void wm_workspace_apply(WmCore *core) {
     for (int i = 0; i < core->frame_count; i++) {
         WmFrame *frame = &core->frames[i];
 
-        int wanted = (frame->workspace == core->current_workspace) &&
-                     !frame->minimized;
+        int wanted = !frame->minimized &&
+                     (frame->sticky || frame->workspace == core->current_workspace);
 
         /* ONLY the frame is mapped and unmapped, never the client inside it.
          *
-         * That is the fix for a window that vanished on a workspace switch.
-         * The client is a child of the frame, so unmapping the frame already
-         * takes it off the screen and mapping the frame brings it back — the
-         * server remembers that the child was mapped. Calling XUnmapWindow on
-         * the client as well was therefore redundant, and it was harmful:
-         * unmapping a window directly makes the server send a real
-         * UnmapNotify for it, and manage_unmap() reads a real UnmapNotify as
-         * the PROGRAM hiding its own window and destroys the frame. The window
-         * was not hidden by its program at all — the manager had just put it
-         * on another desk — but the event looked identical, so the whole
-         * window was thrown away the moment its desk was left. Minimise and
-         * restore already work this way (they touch only frame->frame), which
-         * is why putting a window away never lost it. */
+         * Windows on other workspaces used to be unmapped, which hid them from
+         * the screen but also made them invisible to capture/compositing tools
+         * such as OBS (window capture would go black after a layout/workspace
+         * switch). Keep those frames mapped and move them off-screen instead:
+         * the user cannot see them, but their contents remain available to
+         * capture. Minimise still unmaps the frame because a minimised window
+         * is intentionally put away by the user/program, not just hidden by a
+         * workspace change. */
         XWindowAttributes attributes;
         int shown = 0;
         if (XGetWindowAttributes(core->display, frame->frame, &attributes)) {
             shown = attributes.map_state == IsViewable;
         }
 
-        if (wanted && !shown) {
-            /* Map without raising every window: raising each in table order
-               makes the last-managed window end up on top on every switch.
-               The focused window on this workspace is raised once below. */
-            XMapWindow(core->display, frame->frame);
-            wm_frame_draw(core, frame);
-        } else if (!wanted && shown) {
-            XUnmapWindow(core->display, frame->frame);
+        if (wanted) {
+            if (frame->ws_hidden || !shown) {
+                if (!shown) {
+                    /* Map without raising every window: raising each in table
+                       order makes the last-managed window end up on top on
+                       every switch. The focused window on this workspace is
+                       raised once below. */
+                    XMapWindow(core->display, frame->frame);
+                }
+                XMoveWindow(core->display, frame->frame, frame->x, frame->y);
+                frame->ws_hidden = 0;
+                wm_frame_draw(core, frame);
+            }
+        } else if (frame->minimized) {
+            frame->ws_hidden = 0;
+        } else {
+            /* Hidden by workspace: keep mapped for capture, move off-screen. */
+            if (!shown) {
+                XMapWindow(core->display, frame->frame);
+            }
+            if (!frame->ws_hidden) {
+                XMoveWindow(core->display, frame->frame, -32000, -32000);
+                frame->ws_hidden = 1;
+            }
         }
     }
 
     if (core->focused != None) {
         focused = wm_frame_find(core, core->focused);
-        if (focused && focused->workspace == core->current_workspace &&
+        if (focused &&
+            (focused->workspace == core->current_workspace || focused->sticky) &&
             !focused->minimized) {
             wm_frame_raise(core, focused);
         }
@@ -135,13 +147,16 @@ static void workspace_focus_stay(WmCore *core, int workspace) {
     }
 
     WmFrame *focused = wm_frame_find(core, core->focused);
-    if (focused && focused->workspace == workspace && !focused->minimized) {
+    if (focused &&
+        (focused->workspace == workspace || focused->sticky) &&
+        !focused->minimized) {
         return;     /* the keyboard is already somewhere it can stay */
     }
 
     for (int i = 0; i < core->focus_history_count; i++) {
         WmFrame *candidate = wm_frame_find(core, core->focus_history[i]);
-        if (candidate && candidate->workspace == workspace &&
+        if (candidate &&
+            (candidate->workspace == workspace || candidate->sticky) &&
             !candidate->minimized) {
             next = candidate->client;
             break;
@@ -160,6 +175,18 @@ static void workspace_focus_stay(WmCore *core, int workspace) {
     }
 }
 
+/* Moving windows on and off screen generates EnterNotify events for the
+   pointer's current position. The focus module follows those events, so a
+   switch would leave focus on whatever window ended up under the cursor rather
+   than the window this workspace remembers. Drop them before returning to the
+   event loop; the intended focus is reasserted below. */
+static Bool workspace_is_enter_notify(Display *display, XEvent *event,
+                                      XPointer arg) {
+    (void)display;
+    (void)arg;
+    return event->type == EnterNotify;
+}
+
 /* Show and hide so that exactly `workspace`'s windows are on screen, with the
    keyboard looked after and the bar told that the answer changed.
  *
@@ -176,7 +203,9 @@ static void workspace_settle(WmCore *core, int workspace) {
        the window that should be in front stays in front on return. */
     if (core->focused != None) {
         WmFrame *focused = wm_frame_find(core, core->focused);
-        if (focused && focused->workspace == workspace && !focused->minimized) {
+        if (focused &&
+            (focused->workspace == workspace || focused->sticky) &&
+            !focused->minimized) {
             wm_frame_raise(core, focused);
             wm_focus_set(core, focused->client);
         }
@@ -194,6 +223,25 @@ static void workspace_settle(WmCore *core, int workspace) {
        answer changes — and a move changes it too: the window that left the
        screen is one of the windows the bar was drawn from. */
     wm_desktop_repaint(core);
+
+    /* Discard pointer-crossing events generated while windows were moved, then
+       reassert the intended focus/raise in case any were processed before we
+       got here. */
+    {
+        XEvent ignored;
+        while (XCheckIfEvent(core->display, &ignored, workspace_is_enter_notify,
+                             (XPointer)0)) {
+        }
+    }
+    if (core->focused != None) {
+        WmFrame *focused = wm_frame_find(core, core->focused);
+        if (focused &&
+            (focused->workspace == workspace || focused->sticky) &&
+            !focused->minimized) {
+            wm_frame_raise(core, focused);
+            wm_focus_set(core, focused->client);
+        }
+    }
 }
 
 void wm_workspace_switch(WmCore *core, int workspace) {

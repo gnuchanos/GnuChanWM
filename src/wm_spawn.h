@@ -28,6 +28,12 @@ int wm_spawn(const char *program, char *const argv[]);
  * be forked. */
 int wm_spawn_command(const char *command);
 
+/* True when a process with this basename is already running. */
+int wm_program_running(const char *program);
+
+/* Like wm_spawn_command, but skips launch when the program is already running. */
+int wm_spawn_command_once(const char *command);
+
 /* Open the terminal found by wm_terminal_program(). */
 int wm_spawn_terminal(void);
 

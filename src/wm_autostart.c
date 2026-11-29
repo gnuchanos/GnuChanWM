@@ -41,11 +41,11 @@ static void start_autostart(const WmCore *core) {
         if (!command[0]) {
             continue;
         }
-        if (wm_spawn_command(command) != 0) {
+        if (wm_spawn_command_once(command) != 0) {
             fprintf(stderr,
                     "gnuchanwm: autostart: could not start '%s'\n", command);
         } else {
-            fprintf(stderr, "gnuchanwm: autostart: started '%s'\n", command);
+            fprintf(stderr, "gnuchanwm: autostart: started/kept '%s'\n", command);
         }
     }
 }

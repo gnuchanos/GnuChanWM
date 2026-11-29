@@ -65,7 +65,6 @@
 #include <Imlib2.h>
 
 #include "wm_core.h"
-#include "wm_compositor.h"
 #include "wm_frame.h"
 #include "wm_style.h"
 #include "wm_switcher.h"
@@ -739,9 +738,7 @@ int wm_switcher_view_open(WmCore *core, WmSwitcher *switcher) {
      * Both calls are safe when nothing is scaled and when the server cannot do
      * this at all: they return having done nothing, which is what lets this be
      * unconditional rather than a test. */
-    wm_compositor_suspend(core);
     pictures_build(core, switcher);
-    wm_compositor_resume(core);
 
     XMapRaised(core->display, view.window);
     XSync(core->display, False);

@@ -27,6 +27,10 @@ typedef struct WmCore WmCore;
    for the stacking rule. */
 void wm_desktop_repaint(WmCore *core);
 
+/* The live system-monitor readout, in the same words the bar draws. Used by
+   the editor preview so it shows real values rather than a placeholder. */
+void wm_system_monitor_label(char *out, unsigned int size);
+
 /* Recreate and apply the root window cursor from the current theme/environment.
    Called after theme/config changes so the desktop pointer matches the session
    the user asked for, not only the one loaded at startup. */

@@ -51,6 +51,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
+
+#include <X11/Xutil.h>
 
 #include "wm_core.h"
 #include "wm_frame.h"
@@ -77,9 +80,12 @@ static int manage_is_unmanaged_type(WmCore *core, Window window) {
     Atom notification = wm_atom(core, "_NET_WM_WINDOW_TYPE_NOTIFICATION");
     Atom tooltip = wm_atom(core, "_NET_WM_WINDOW_TYPE_TOOLTIP");
     Atom popup_menu = wm_atom(core, "_NET_WM_WINDOW_TYPE_POPUP_MENU");
+    Atom dropdown_menu = wm_atom(core, "_NET_WM_WINDOW_TYPE_DROPDOWN_MENU");
     Atom combo = wm_atom(core, "_NET_WM_WINDOW_TYPE_COMBO");
     Atom dnd = wm_atom(core, "_NET_WM_WINDOW_TYPE_DND");
     Atom menu = wm_atom(core, "_NET_WM_WINDOW_TYPE_MENU");
+    Atom utility = wm_atom(core, "_NET_WM_WINDOW_TYPE_UTILITY");
+    Atom dialog = wm_atom(core, "_NET_WM_WINDOW_TYPE_DIALOG");
 
     Atom actual_type = None;
     int actual_format = 0;
@@ -87,6 +93,8 @@ static int manage_is_unmanaged_type(WmCore *core, Window window) {
     unsigned long after = 0;
     unsigned char *data = NULL;
     int unmanaged = 0;
+    int is_utility = 0;
+    int is_dialog = 0;
 
     if (XGetWindowProperty(core->display, window, core->net_wm_window_type,
                            0, 32, False, XA_ATOM, &actual_type, &actual_format,
@@ -96,10 +104,16 @@ static int manage_is_unmanaged_type(WmCore *core, Window window) {
             for (unsigned long i = 0; i < items; i++) {
                 if (atoms[i] == dock || atoms[i] == splash ||
                     atoms[i] == notification || atoms[i] == tooltip ||
-                    atoms[i] == popup_menu || atoms[i] == combo ||
-                    atoms[i] == dnd || atoms[i] == menu) {
+                    atoms[i] == popup_menu || atoms[i] == dropdown_menu ||
+                    atoms[i] == combo || atoms[i] == dnd ||
+                    atoms[i] == menu) {
                     unmanaged = 1;
-                    break;
+                }
+                if (atoms[i] == utility) {
+                    is_utility = 1;
+                }
+                if (atoms[i] == dialog) {
+                    is_dialog = 1;
                 }
             }
         }
@@ -107,7 +121,53 @@ static int manage_is_unmanaged_type(WmCore *core, Window window) {
             XFree(data);
         }
     }
-    return unmanaged;
+    if (unmanaged) {
+        return 1;
+    }
+
+    /* Steam and similar clients sometimes show notification/toast popups as
+       transient UTILITY/DIALOG windows without setting
+       _NET_WM_WINDOW_TYPE_NOTIFICATION. Framing them gives them a title bar and
+       can interact badly with their own rendering; leaving them unmanaged lets
+       the client place and draw them as intended. */
+    if (is_utility || is_dialog) {
+        Window transient_for = None;
+        if (XGetTransientForHint(core->display, window, &transient_for) &&
+            transient_for != None) {
+            XClassHint class_hint;
+            memset(&class_hint, 0, sizeof(class_hint));
+            if (XGetClassHint(core->display, window, &class_hint)) {
+                int steam_like = 0;
+                if (class_hint.res_name &&
+                    strcasecmp(class_hint.res_name, "steam") == 0) {
+                    steam_like = 1;
+                }
+                if (class_hint.res_name &&
+                    strcasecmp(class_hint.res_name, "steamwebhelper") == 0) {
+                    steam_like = 1;
+                }
+                if (class_hint.res_class &&
+                    strcasecmp(class_hint.res_class, "steam") == 0) {
+                    steam_like = 1;
+                }
+                if (class_hint.res_class &&
+                    strcasecmp(class_hint.res_class, "steamwebhelper") == 0) {
+                    steam_like = 1;
+                }
+                if (class_hint.res_name) {
+                    XFree(class_hint.res_name);
+                }
+                if (class_hint.res_class) {
+                    XFree(class_hint.res_class);
+                }
+                if (steam_like) {
+                    return 1;
+                }
+            }
+        }
+    }
+
+    return 0;
 }
 
 /* The fullscreen state a client opened with.
@@ -188,6 +248,15 @@ static void manage_map(WmCore *core, Window window) {
     manage_read_fullscreen_hint(core, frame);
 
     wm_focus_set(core, window);
+}
+
+/* A window the manager created for its own UI — the bar editor — maps without
+   a MapRequest, because a client's map is what the server redirects to us and
+   ours is not a client's. It still wants exactly the same frame, title bar and
+   focus as any other window, so the editor hands it to the same path a new
+   client would take rather than drawing a title bar of its own. */
+void wm_manage_adopt(WmCore *core, Window window) {
+    manage_map(core, window);
 }
 
 /* The EWMH fullscreen request, as a client sends it.

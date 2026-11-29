@@ -120,12 +120,14 @@ void wm_config_bar_rect(const WmBar *bar, int screen_width, int screen_height,
     }
 
     /* X and Y, when written, are the bar's own corner and win over the edge
-       Position chose. -1 is "not written" and leaves the edge where it is;
-       zero is the very corner of the screen and is kept. */
-    if (bar->x >= 0) {
+       Position chose. -1 alone means "not written"; every other value,
+       including a negative offset from dragging a full-length bar left or up,
+       is a real coordinate. Treating all negatives as unset used to throw away
+       exactly the drags a vertical or edge-to-edge bar needs. */
+    if (bar->x != -1) {
         bx = bar->x;
     }
-    if (bar->y >= 0) {
+    if (bar->y != -1) {
         by = bar->y;
     }
 
@@ -349,6 +351,50 @@ void wm_config_apply(WmCore *core) {
                                     switcher[i].written,
                                     *switcher[i].resolved);
             }
+        }
+    }
+    /* Centralized GnuChanSettings ThemeColor override for title bar/frame/switcher */
+    {
+        typedef struct { const char *name; const char *bg; const char *panel; const char *panel_unfocused; const char *edge; const char *field; const char *text; const char *muted; const char *accent; const char *accent_dim; } P;
+        static const P presets[] = {
+            {"Purple","#1a0b2e","#32143f","#241033","#7b2cbf","#241033","#e0c3fc","#9d7bba","#c77dff","#7b2cbf"},
+            {"Black","#101010","#2a2a2a","#202020","#666666","#202020","#f5f5f5","#b8b8b8","#c4c4c4","#666666"},
+            {"White","#ffffff","#d4d4d4","#e8e8e8","#666666","#e8e8e8","#171717","#5a5a5a","#414141","#666666"},
+            {"Gray","#101010","#2a2a2a","#202020","#666666","#202020","#f5f5f5","#b8b8b8","#a0a0a0","#666666"},
+            {"Blue","#161e27","#2b3d51","#27323f","#5e82aa","#27323f","#ebf0f5","#a4b4c6","#55a5ff","#5e82aa"},
+            {"Green","#17231a","#2c4733","#28382c","#61966f","#28382c","#ebf2ed","#a5bdab","#5bd27a","#61966f"},
+            {"Orange","#271e16","#513b2b","#3f3127","#aa7e5d","#3f3127","#f5efeb","#c6b2a3","#ff9c52","#aa7e5d"},
+            {"Yellow","#252214","#4b4426","#3b3623","#a09053","#3b3623","#f4f2e9","#c1ba9f","#e7c43c","#a09053"},
+            {"Red","#27181a","#512f33","#3f292c","#aa666e","#3f292c","#f5eced","#c6a7ab","#ff6678","#aa666e"},
+            {"Pink","#271a20","#513341","#3f2c35","#aa6e8a","#3f2c35","#f5edf1","#c6abb7","#ff78b7","#aa6e8a"},
+        };
+        char sys[1024]; const char *xdg=getenv("XDG_CONFIG_HOME"), *home=getenv("HOME");
+        if(xdg&&*xdg) snprintf(sys,sizeof(sys),"%s/GnuChanSettings/system.conf",xdg);
+        else if(home&&*home) snprintf(sys,sizeof(sys),"%s/.config/GnuChanSettings/system.conf",home);
+        else sys[0]='\0';
+        FILE *f = sys[0]?fopen(sys,"r"):NULL; char name[64]="";
+        if(f){ char line[512]; while(fgets(line,sizeof(line),f)){ char *q=line; while(*q==' '||*q=='\t')q++; if(strncmp(q,"ThemeColor",10)!=0) continue; char *eq=strchr(q,'='); if(!eq) continue; char *v=eq+1; while(*v==' '||*v=='\t'||*v=='"'||*v=='\'')v++; size_t n=strcspn(v," \t\r\n\"'#;,"); if(n>0&&n<sizeof(name)){memcpy(name,v,n);name[n]='\0';} break; } fclose(f); }
+        const P *pr=NULL; for(size_t i=0;i<sizeof(presets)/sizeof(presets[0]);i++) if(name[0] && strcmp(presets[i].name,name)==0){pr=&presets[i];break;}
+        if(pr){
+            core->style.background       = wm_style_colour(core->display, core->screen, pr->bg, core->style.background);
+            core->style.panel            = wm_style_colour(core->display, core->screen, pr->panel, core->style.panel);
+            core->style.panel_unfocused  = wm_style_colour(core->display, core->screen, pr->panel_unfocused, core->style.panel_unfocused);
+            core->style.panel_edge       = wm_style_colour(core->display, core->screen, pr->edge, core->style.panel_edge);
+            core->style.field            = wm_style_colour(core->display, core->screen, pr->field, core->style.field);
+            core->style.text             = wm_style_colour(core->display, core->screen, pr->text, core->style.text);
+            core->style.text_muted       = wm_style_colour(core->display, core->screen, pr->muted, core->style.text_muted);
+            core->style.accent           = wm_style_colour(core->display, core->screen, pr->accent, core->style.accent);
+            core->style.accent_dim       = wm_style_colour(core->display, core->screen, pr->accent_dim, core->style.accent_dim);
+            core->style.border           = wm_style_colour(core->display, core->screen, pr->accent, core->style.border);
+            core->style.border_unfocused = wm_style_colour(core->display, core->screen, pr->edge, core->style.border_unfocused);
+            core->style.border_moved     = wm_style_colour(core->display, core->screen, pr->accent, core->style.border_moved);
+            core->style.switcher_background    = wm_style_colour(core->display, core->screen, pr->bg, core->style.switcher_background);
+            core->style.switcher_panel         = wm_style_colour(core->display, core->screen, pr->panel_unfocused, core->style.switcher_panel);
+            core->style.switcher_cell_border   = wm_style_colour(core->display, core->screen, pr->edge, core->style.switcher_cell_border);
+            core->style.switcher_select_border = wm_style_colour(core->display, core->screen, pr->accent, core->style.switcher_select_border);
+            core->style.switcher_text          = wm_style_colour(core->display, core->screen, pr->text, core->style.switcher_text);
+            core->style.switcher_select_text   = wm_style_colour(core->display, core->screen, pr->accent, core->style.switcher_select_text);
+            core->style.switcher_field         = wm_style_colour(core->display, core->screen, pr->field, core->style.switcher_field);
         }
     }
     if (core->config.border_width > 0) {

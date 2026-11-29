@@ -96,7 +96,8 @@ WmFrame *wm_focus_previous(WmCore *core) {
             continue;
         }
         WmFrame *frame = wm_frame_find(core, window);
-        if (frame && frame->workspace == core->current_workspace) {
+        if (frame &&
+            (frame->workspace == core->current_workspace || frame->sticky)) {
             return frame;
         }
     }
@@ -198,7 +199,10 @@ static int focus_client(WmCore *core, Window window) {
         return 0;
     }
 
-    if (accepts_input) {
+    /* Some clients (notably Wine/Proton) advertise InputHint=false but still
+       expect the WM to push focus, or fail to act on WM_TAKE_FOCUS. Try
+       XSetInputFocus as well for compatibility. */
+    if (accepts_input || takes_focus) {
         XSetInputFocus(core->display, window, RevertToPointerRoot, CurrentTime);
     }
     if (takes_focus) {
@@ -213,6 +217,43 @@ static int focus_client(WmCore *core, Window window) {
         XSendEvent(core->display, window, False, NoEventMask, &event);
     }
     return 1;
+}
+
+static void focus_set_net_wm_state_focused(WmCore *core, Window window, int on) {
+    if (window == None || window == core->root || core->net_wm_state == None ||
+        core->net_wm_state_focused == None) {
+        return;
+    }
+
+    Atom actual_type = None;
+    int actual_format = 0;
+    unsigned long nitems = 0;
+    unsigned long bytes_after = 0;
+    unsigned char *data = NULL;
+    Atom states[8];
+    int count = 0;
+
+    if (XGetWindowProperty(core->display, window, core->net_wm_state,
+                           0, 16, False, XA_ATOM, &actual_type, &actual_format,
+                           &nitems, &bytes_after, &data) == Success &&
+        actual_type == XA_ATOM && actual_format == 32 && data) {
+        Atom *atoms = (Atom *)data;
+        for (unsigned long i = 0; i < nitems && count < (int)(sizeof(states)/sizeof(states[0])); i++) {
+            if (atoms[i] == core->net_wm_state_focused) {
+                continue;
+            }
+            states[count++] = atoms[i];
+        }
+    }
+    if (data) {
+        XFree(data);
+    }
+    if (on && count < (int)(sizeof(states)/sizeof(states[0]))) {
+        states[count++] = core->net_wm_state_focused;
+    }
+    XChangeProperty(core->display, window, core->net_wm_state,
+                    XA_ATOM, 32, PropModeReplace,
+                    (unsigned char *)states, count);
 }
 
 void wm_focus_set(WmCore *core, Window window) {
@@ -234,6 +275,7 @@ void wm_focus_set(WmCore *core, Window window) {
         XSetInputFocus(core->display, core->root, RevertToPointerRoot,
                        CurrentTime);
         XDeleteProperty(core->display, core->root, core->net_active_window);
+        focus_set_net_wm_state_focused(core, previous, 0);
         wm_manage_frame(core, previous);
         return;
     }
@@ -244,6 +286,16 @@ void wm_focus_set(WmCore *core, Window window) {
     }
     if (attributes.map_state != IsViewable) {
         return;
+    }
+
+    /* Windows on other workspaces are kept mapped off-screen for capture, so
+       IsViewable alone is not enough. Never give keyboard focus to a window the
+       user cannot see on the current workspace. */
+    {
+        WmFrame *frame = wm_frame_find(core, window);
+        if (frame && frame->workspace != core->current_workspace && !frame->sticky) {
+            return;
+        }
     }
 
     if (core->focused == window) {
@@ -282,6 +334,8 @@ void wm_focus_set(WmCore *core, Window window) {
     XChangeProperty(core->display, core->root, core->net_active_window,
                     XA_WINDOW, 32, PropModeReplace,
                     (unsigned char *)&window, 1);
+    focus_set_net_wm_state_focused(core, previous, 0);
+    focus_set_net_wm_state_focused(core, window, 1);
 
     /* Redraw both the window that lost the focus and the one that gained it:
        the bar and the outline of each are drawn in the colour that says which
@@ -310,13 +364,18 @@ void wm_focus_sanitize(WmCore *core) {
     }
 
     XWindowAttributes attributes;
-    if (XGetWindowAttributes(core->display, core->focused, &attributes) &&
-        attributes.map_state == IsViewable) {
+    int viewable = XGetWindowAttributes(core->display, core->focused, &attributes) &&
+                   attributes.map_state == IsViewable;
+    WmFrame *focused = wm_frame_find(core, core->focused);
+    int on_workspace = !focused ||
+                       ((focused->workspace == core->current_workspace || focused->sticky) &&
+                        !focused->minimized);
+    if (viewable && on_workspace) {
         return;
     }
 
-    /* The focused client is gone or no longer on screen (for example a window
-       withdrawn/minimized to tray by its application). Move focus to a sane
+    /* The focused client is gone, no longer on screen, or lives on another
+       workspace (kept mapped off-screen for capture). Move focus to a sane
        window so keyboard handling does not remain tied to a stale client. */
     Window stale = core->focused;
     core->focused = None;
@@ -347,12 +406,22 @@ static void focus_event(WmCore *core, XEvent *event) {
            own descendants, not into the window itself — refocusing there makes
            focus jump back while the user is already working in the window.
            Virtual crossings are the pointer moving "through" because stacking
-           changed, not because the hand moved to this window. */
+           changed, not because the hand moved to this window.
+         *
+         * A fullscreen window keeps focus while the pointer wanders: games and
+         * Wine/Proton often run without a pointer grab, so the cursor can leave
+         * the window and EnterNotify on root would otherwise steal keyboard focus.
+         * Explicit clicks and key actions still change focus. */
         if (event->xcrossing.mode == NotifyNormal &&
             event->xcrossing.detail != NotifyInferior &&
             event->xcrossing.detail != NotifyVirtual) {
             Window target = focus_target(core, event->xcrossing.window);
             if (target != None) {
+                WmFrame *focused = wm_frame_find(core, core->focused);
+                if (focused && wm_frame_is_fullscreen(focused) &&
+                    target != core->focused) {
+                    break;
+                }
                 wm_focus_set(core, target);
             }
         }
@@ -368,6 +437,17 @@ static void focus_event(WmCore *core, XEvent *event) {
             break;
         }
         Window client = focus_target(core, event->xbutton.window);
+        if (client == None) {
+            /* Some games/fullscreen apps use override-redirect or otherwise
+               unmanaged windows. An explicit click should still be able to give
+               them keyboard focus. */
+            XWindowAttributes attr;
+            Window target = event->xbutton.window;
+            if (XGetWindowAttributes(core->display, target, &attr) &&
+                attr.map_state == IsViewable && attr.width >= 200 && attr.height >= 200) {
+                client = target;
+            }
+        }
         wm_focus_click(core, client);
         /* Clicking a window brings it forward, which is what makes a stack of
            windows usable: without this the one that was opened last is on top

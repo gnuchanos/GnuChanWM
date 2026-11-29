@@ -5,7 +5,7 @@
  * It has to know two things Python knows and a naive read would get wrong:
  *
  *   - a '#' begins a comment, but only outside a string, so a colour written
- *     as "#27022b" survives;
+ *     as "#1a0b2e" survives;
  *   - whitespace — newlines included — separates tokens and nothing more.
  *
  * Everything after that is a recursive descent over the tokens. A statement

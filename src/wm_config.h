@@ -52,6 +52,7 @@ typedef enum WmWidgetKind {
     WM_WIDGET_EMPTY_SPACE,      /* flexible space; shares what is left over */
     WM_WIDGET_TEXT_BOX,         /* fixed text                               */
     WM_WIDGET_CLOCK,            /* the time, in a strftime format           */
+    WM_WIDGET_SYSTEM_MONITOR,   /* live CPU/GPU/Temp readout               */
 } WmWidgetKind;
 
 /* One widget, as written. The colours are text, not pixels, because a colour
@@ -170,6 +171,15 @@ typedef struct WmBar {
     int widget_count;
 } WmBar;
 
+/* The compositor backend. XRender is the compatible/minimal path; GLX/OpenGL
+   is the modern path with better blur/vsync options. AUTO picks the best
+   available backend and falls back safely. */
+typedef enum WmCompositorBackend {
+    WM_COMPOSITOR_BACKEND_AUTO = 0,
+    WM_COMPOSITOR_BACKEND_XRENDER,
+    WM_COMPOSITOR_BACKEND_GLX,
+} WmCompositorBackend;
+
 /* What a mouse button does. The script names it —
    `RightClick="context_menu"` — and this is what the name means to the
    manager.
@@ -276,7 +286,7 @@ typedef struct WmConfig {
     char switcher_select_text[WM_CONFIG_TEXT_LENGTH];
     char switcher_field[WM_CONFIG_TEXT_LENGTH];
 
-    /* gcl_Window.background_color = "#27022b": the flat colour the desktop is
+    /* gcl_Window.background_color = "#1a0b2e": the flat colour the desktop is
        painted in when no wallpaper is named — or when the one named cannot be
        read. It is what the root window's background is set to, which is the
        colour the server repaints every uncovered part of the desktop with.
@@ -374,6 +384,25 @@ typedef struct WmConfig {
        GnuChanSL from PATH. They are commands, not just program names. */
     char screensaver_command[WM_CONFIG_TEXT_LENGTH];
     char lockscreen_command[WM_CONFIG_TEXT_LENGTH];
+
+    /* --- compositor --------------------------------------------------------
+     *
+     * GnuChanWM's built-in compositor is the primary path. An external
+     * compositor (picom etc.) is optional: when one owns _NET_WM_CM_Sn, the
+     * built-in compositor stays off to avoid redirect/composite conflicts.
+     *
+     * backend: auto / xrender / glx
+     * vsync:   prevent tearing when the backend supports it
+     * blur:    simple background blur for transparent surfaces
+     * animations: simple fade/transition animations
+     */
+    int compositor_enabled;
+    WmCompositorBackend compositor_backend;
+    int compositor_vsync;
+    int compositor_blur;
+    int compositor_animations;
+    int compositor_animation_duration; /* milliseconds, 0 = instant */
+    int compositor_shadow;
 
     /* The bars, in the order the script wrote them. A session may have none,
        one, or several; `bar_count` is how many there are and every reader

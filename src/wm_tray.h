@@ -52,6 +52,14 @@ typedef struct WmCore WmCore;
    for and the room the icons take are the same number. */
 int wm_tray_extent(WmCore *core, int thickness);
 
+/* The group box's separator, as written in the config: a mark such as "|" drawn
+   in each gap between docked icons, in `colour` (empty means `foreground`).
+   The bar calls this before it measures the tray, because a mark needs a wider
+   gap than two pixels and the measuring pass and the drawing pass must agree on
+   the room the icons take. An empty mark restores the ordinary narrow gap. */
+void wm_tray_set_separator(WmCore *core, const char *mark,
+                           const char *colour, const char *foreground);
+
 /* Where the tray sits, and how big it is. Called by the bar's own drawing for
    the cell the group box was given, with the cell's place INSIDE that bar —
    `bar` is the bar's window, which is what turns the cell's own coordinates

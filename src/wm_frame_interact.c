@@ -338,14 +338,6 @@ static void frame_event(WmCore *core, XEvent *event) {
             frame = alt_frame;
             wm_frame_activate(core, frame);
 
-            /* A frame that is maximised is put back before it is moved or
-               resized: dragging a full-screen window is almost always meant as
-               "take it out of full screen", and a resize of one has nothing to
-               grab because its edges are the screen's. */
-            if (frame->maximized) {
-                wm_frame_maximize(core, frame);
-            }
-
             /* The press on the client is held by a synchronous passive grab;
                releasing it without replaying is what makes the press the
                manager's rather than the program's. The frame's own window has
@@ -423,6 +415,27 @@ static void frame_event(WmCore *core, XEvent *event) {
             }
         }
         if (frame->dragging) {
+            /* Only leave maximized state on actual drag motion, not on a plain
+               Alt+click, so clicking a maximized window does not change its
+               mode by itself. */
+            if (frame->maximized) {
+                int old_width = frame_width(frame);
+                int pointer_x = event->xmotion.x_root;
+                int pointer_y = event->xmotion.y_root;
+                double ratio_x = old_width > 0
+                    ? (double)(pointer_x - frame->x) / (double)old_width
+                    : 0.5;
+                if (ratio_x < 0.0) ratio_x = 0.0;
+                if (ratio_x > 1.0) ratio_x = 1.0;
+                wm_frame_maximize(core, frame);
+                frame->x = pointer_x - (int)(ratio_x * frame_width(frame));
+                frame->y = pointer_y - WM_TITLE_HEIGHT / 2;
+                wm_frame_move(core, frame, frame->x, frame->y);
+                frame->drag_pointer_x = pointer_x;
+                frame->drag_pointer_y = pointer_y;
+                frame->drag_frame_x = frame->x;
+                frame->drag_frame_y = frame->y;
+            }
             int x = frame->drag_frame_x +
                     (event->xmotion.x_root - frame->drag_pointer_x);
             int y = frame->drag_frame_y +
@@ -431,6 +444,18 @@ static void frame_event(WmCore *core, XEvent *event) {
                can always be put somewhere it can be grabbed again. */
             wm_frame_move(core, frame, x, y);
         } else if (frame->resizing) {
+            if (frame->maximized) {
+                wm_frame_maximize(core, frame);
+                frame->resize_x = frame->x;
+                frame->resize_y = frame->y;
+                frame->resize_width = frame->client_width;
+                frame->resize_height = frame->client_height;
+                frame->resize_pointer_x = event->xmotion.x_root;
+                frame->resize_pointer_y = event->xmotion.y_root;
+                frame->resize_edges = resize_edges_at(frame,
+                    event->xmotion.x_root - frame->x,
+                    event->xmotion.y_root - frame->y);
+            }
             frame_resize_drag(core, frame,
                               event->xmotion.x_root, event->xmotion.y_root);
         }

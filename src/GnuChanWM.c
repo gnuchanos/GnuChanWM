@@ -72,7 +72,6 @@ static void register_modules(WmCore *core) {
        which draws. Registered after either of them, the first draw after a
        resize would be from a pixmap the server has already thrown away, and
        the window would show a torn or missing picture for a frame. */
-    wm_register(core, &wm_compositor_module);
     /* RandR updates the screen geometry before frame/manage and resizes any
        fullscreen client to the newly selected mode. */
     wm_register(core, &wm_randr_module);

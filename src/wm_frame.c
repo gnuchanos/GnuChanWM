@@ -82,7 +82,6 @@
 #include <unistd.h>
 
 #include "wm_core.h"
-#include "wm_compositor.h"
 #include "wm_desktop.h"
 #include "wm_frame.h"
 #include "wm_frame_geometry.h"
@@ -240,7 +239,14 @@ static void frame_publish_extents(WmCore *core, WmFrame *frame) {
  * toggle, a fullscreen resize) end there too, and every one of them has to
  * move the frame, the client and the bar as ONE change. */
 void frame_apply(WmCore *core, WmFrame *frame) {
-    XMoveResizeWindow(core->display, frame->frame, frame->x, frame->y,
+    /* Workspace-hidden frames stay mapped for capture but are parked
+       off-screen. Keep them there even when their size or client layout is
+       reapplied, so a background update does not pull them onto the current
+       workspace. Logical coordinates in frame->x/frame->y remain unchanged. */
+    int frame_x = frame->ws_hidden ? -32000 : frame->x;
+    int frame_y = frame->ws_hidden ? -32000 : frame->y;
+
+    XMoveResizeWindow(core->display, frame->frame, frame_x, frame_y,
                       (unsigned int)frame_width(frame),
                       (unsigned int)frame_height(frame));
 
@@ -315,10 +321,14 @@ void wm_frame_move(WmCore *core, WmFrame *frame, int x, int y) {
 /* Write the client's _NET_WM_DESKTOP. It is the workspace the frame is on,
    published on the CLIENT (not the root) so a dock or pager can ask each window
    which desk holds it rather than inferring it. Done when the frame is made and
-   again whenever the window is moved between workspaces (wm_workspace.c). */
+   again whenever the window is moved between workspaces (wm_workspace.c).
+   Sticky windows are visible on every workspace, so they are published as
+   0xFFFFFFFF (all desktops). */
 void wm_frame_publish_desktop(WmCore *core, WmFrame *frame) {
     long workspace = frame->workspace;
-    if (workspace < 0) {
+    if (frame->sticky) {
+        workspace = 0xFFFFFFFFL;
+    } else if (workspace < 0) {
         workspace = 0;
     }
     XChangeProperty(core->display, frame->client, core->net_wm_desktop,
@@ -938,7 +948,8 @@ static WmFrame *frame_next_visible(WmCore *core, Window client) {
             i += core->frame_count;
         }
         if (!core->frames[i].minimized &&
-            core->frames[i].workspace == core->current_workspace) {
+            (core->frames[i].workspace == core->current_workspace ||
+             core->frames[i].sticky)) {
             return &core->frames[i];
         }
     }
@@ -950,6 +961,7 @@ void wm_frame_minimize(WmCore *core, WmFrame *frame) {
         return;
     }
     frame->minimized = 1;
+    frame->ws_hidden = 0;
     XUnmapWindow(core->display, frame->frame);
 
     /* The keyboard cannot stay on a window that is not on the screen, so it
@@ -982,6 +994,8 @@ void wm_frame_restore(WmCore *core, WmFrame *frame) {
         return;
     }
     frame->minimized = 0;
+    frame->ws_hidden = 0;
+    XMoveWindow(core->display, frame->frame, frame->x, frame->y);
     XMapRaised(core->display, frame->frame);
 
     /* A window that was put away comes back whole. The frame and the client
@@ -1074,9 +1088,8 @@ WmFrame *wm_frame_create(WmCore *core, Window client) {
      * workspace a program belongs to, sets this property before the MapRequest.
      * Without this the window always lands on the current workspace, ignoring
      * the placement hint.
-     * Only values in the valid range are accepted; 0xFFFFFFFF ("all desktops")
-     * is left on the current workspace because this desktop has no sticky
-     * window concept. */
+     * 0xFFFFFFFF means "all desktops"; such windows are kept sticky and shown
+     * on every workspace. */
     {
         Atom actual_type = None;
         int actual_format = 0;
@@ -1089,9 +1102,11 @@ WmFrame *wm_frame_create(WmCore *core, Window client) {
                                &prop_data) == Success) {
             if (prop_data && actual_type == XA_CARDINAL &&
                 actual_format == 32 && items >= 1) {
-                long requested = *(long *)prop_data;
+                unsigned long requested = *(unsigned long *)prop_data;
                 int count = wm_workspace_count(core);
-                if (requested >= 0 && requested < count) {
+                if (requested == 0xFFFFFFFFUL) {
+                    frame->sticky = 1;
+                } else if ((long)requested >= 0 && (long)requested < count) {
                     frame->workspace = (int)requested;
                 }
             }
@@ -1102,7 +1117,8 @@ WmFrame *wm_frame_create(WmCore *core, Window client) {
     }
 
     /* The desk the window landed on is published on the client itself, so a
-       dock reading _NET_WM_DESKTOP can tell which workspace it belongs to. */
+       dock reading _NET_WM_DESKTOP can tell which workspace it belongs to.
+       Sticky windows are published as all-desktops. */
     wm_frame_publish_desktop(core, frame);
     frame->client_width = attributes.width > 1 ? attributes.width : 80;
     frame->client_height = attributes.height > 1 ? attributes.height : 24;
@@ -1365,10 +1381,22 @@ WmFrame *wm_frame_create(WmCore *core, Window client) {
        icindeki frame_publish_fullscreen_state uyarisi). Maskeyi buradan
        KALDIRMA — _NET_WM_STATE degisimlerini kacirirsin; bunun yerine yazma
        yolunu koru. */
+    /* Keep whatever mask the window already has. For a normal client that mask
+       belongs to another X client and is unaffected by the change below, but
+       the bar editor is OUR window: we created it with ButtonPress, KeyPress
+       and Expose selected, then handed it to this same framing path. Replacing
+       its mask here made every click and keystroke in the editor disappear —
+       the WM had asked the server not to tell it about them. OR the bits we
+       need instead, so both the editor and the frame get their events. */
+    XWindowAttributes existing;
+    long keep_mask = 0;
+    if (XGetWindowAttributes(core->display, client, &existing)) {
+        keep_mask = existing.your_event_mask;
+    }
     XSetWindowAttributes client_attributes;
     memset(&client_attributes, 0, sizeof(client_attributes));
     client_attributes.event_mask =
-        PropertyChangeMask | StructureNotifyMask | EnterWindowMask;
+        keep_mask | PropertyChangeMask | StructureNotifyMask | EnterWindowMask;
     /* Openbox uses the same boundary: pointer events that the application did
        not select must stop at its top-level window instead of propagating to
        the root, where the WM's desktop click handler would consume them. */
@@ -1450,17 +1478,6 @@ WmFrame *wm_frame_create(WmCore *core, Window client) {
 }
 
 void wm_frame_destroy(WmCore *core, WmFrame *frame, int client_gone) {
-    /* A window that was being drawn scaled is given back to the server before
-       anything else. Leaving it redirected would leave it in the one state
-       this module exists to avoid: a window nobody draws. It is done here and
-       not left for the compositor's own cleanup because the client may outlive
-       the frame — a reparented window is put back on the root below, and it
-       has to be the server's again when it gets there. */
-    if (frame->scaled) {
-        wm_compositor_unscale(core, frame->client);
-        frame->scaled = 0;
-    }
-
     /* A window that was fullscreen is told it is not, before it is given back
        or destroyed. The state lives in the CLIENT's own property, and a client
        that outlives this manager — one that is put back on the root below —

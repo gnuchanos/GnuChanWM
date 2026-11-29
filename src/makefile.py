@@ -69,7 +69,6 @@ SOURCES = (
     "wm_focus.c",
     "wm_switcher.c",
     "wm_switcher_view.c",
-    "wm_compositor.c",
     "wm_randr.c",
     "wm_spawn.c",
     "wm_autostart.c",
@@ -93,7 +92,7 @@ HEADERS = (
     "wm_theme.h",
     "wm_config.h", "wm_config_parser.h",
     "wm_workspace.h", "wm_desktop.h", "wm_image.h",
-    "wm_tray.h", "wm_switcher.h", "wm_compositor.h", "wm_randr.h",
+    "wm_tray.h", "wm_switcher.h", "wm_randr.h",
 )
 
 FALLBACK_TERMINAL = "xterm"
@@ -275,7 +274,7 @@ def compositor_headers_present() -> bool:
 
     They are the WM's own dependency and not the session's. A server that does
     not implement the extensions is found out at start-up, and every window
-    then behaves as it did before the module existed — see wm_compositor.c.
+    then behaves as it did before the module existed.
     """
     return (header_present("X11/extensions/Xcomposite.h") and
             header_present("X11/extensions/Xdamage.h") and
@@ -419,7 +418,7 @@ def x11_flags() -> tuple[list[str], list[str]]:
     xdamage to be told when the program has drawn again, and xrender to draw
     the picture at the size the frame is. They are dependencies of the build
     and not of the session — a server that lacks the extensions answers so at
-    start-up and every window behaves as it did before (see wm_compositor.c).
+    start-up and every window behaves as it did before.
     """
     pkg_config = shutil.which("pkg-config")
     if pkg_config is not None:
@@ -429,12 +428,12 @@ def x11_flags() -> tuple[list[str], list[str]]:
         cflags = run([pkg_config, "--cflags",
                       "x11", "xft", "xcursor", "imlib2",
                       "xcomposite", "xdamage", "xrender", "xrandr",
-                      "xscrnsaver", "xext"],
+                      "xscrnsaver", "xext", "xfixes", "gl"],
                      capture=True)
         libs = run([pkg_config, "--libs",
                     "x11", "xft", "xcursor", "imlib2",
                     "xcomposite", "xdamage", "xrender", "xrandr",
-                    "xscrnsaver", "xext"],
+                    "xscrnsaver", "xext", "xfixes", "gl"],
                    capture=True)
         if cflags.returncode == 0 and libs.returncode == 0:
             return cflags.stdout.split(), libs.stdout.split()
@@ -443,7 +442,7 @@ def x11_flags() -> tuple[list[str], list[str]]:
     return (fallback_includes,
             ["-lX11", "-lXft", "-lXcursor", "-lImlib2",
              "-lXcomposite", "-lXdamage", "-lXrender", "-lXrandr",
-             "-lXss", "-lXext"])
+             "-lXss", "-lXext", "-lXfixes", "-lGL"])
 
 
 def check_sources() -> None:

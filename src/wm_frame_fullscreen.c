@@ -22,7 +22,6 @@
 #include <stdio.h>
 
 #include "wm_core.h"
-#include "wm_compositor.h"
 #include "wm_frame.h"
 #include "wm_frame_geometry.h"
 #include "wm_frame_internal.h"
@@ -44,7 +43,6 @@ void wm_frame_toggle_scaling(WmCore *core, WmFrame *frame) {
            user was looking at — rather than the window jumping back to the
            size it asked for when it opened, which is the size the frame was
            built to avoid. */
-        wm_compositor_unscale(core, frame->client);
         frame->scaled = 0;
         frame_apply(core, frame);
         frame_notify_configure(core, frame);
@@ -58,13 +56,8 @@ void wm_frame_toggle_scaling(WmCore *core, WmFrame *frame) {
        hand that pressed the key may have expected the frame to stay exactly as
        it is. It does — the frame is not touched — but what is inside it
        changes, and that is the whole of the feature. */
-    if (wm_compositor_scale(core, frame->client) != 0) {
-        fprintf(stderr, "gnuchanwm: this window cannot be scaled to its frame; "
-                        "it is left as it was.\n");
-        return;
-    }
-
-    frame->scaled = 1;
+    fprintf(stderr, "gnuchanwm: window scaling is not available.\n");
+    return;
 
     /* The window is put back to the size its content is drawn at. It is moved
        and resized directly rather than through frame_apply(), which skips the
@@ -130,16 +123,36 @@ void frame_publish_fullscreen_state(WmCore *core, WmFrame *frame, int on) {
     if (frame->client == None || core->net_wm_state == None) {
         return;
     }
-    if (on) {
-        Atom states[1];
-        states[0] = core->net_wm_state_fullscreen;
-        XChangeProperty(core->display, frame->client, core->net_wm_state,
-                        XA_ATOM, 32, PropModeReplace,
-                        (unsigned char *)states, 1);
-    } else {
-        XChangeProperty(core->display, frame->client, core->net_wm_state,
-                        XA_ATOM, 32, PropModeReplace, NULL, 0);
+
+    Atom actual_type = None;
+    int actual_format = 0;
+    unsigned long nitems = 0;
+    unsigned long bytes_after = 0;
+    unsigned char *data = NULL;
+    Atom states[8];
+    int count = 0;
+
+    if (XGetWindowProperty(core->display, frame->client, core->net_wm_state,
+                           0, 16, False, XA_ATOM, &actual_type, &actual_format,
+                           &nitems, &bytes_after, &data) == Success &&
+        actual_type == XA_ATOM && actual_format == 32 && data) {
+        Atom *atoms = (Atom *)data;
+        for (unsigned long i = 0; i < nitems && count < (int)(sizeof(states)/sizeof(states[0])); i++) {
+            if (atoms[i] == core->net_wm_state_fullscreen) {
+                continue;
+            }
+            states[count++] = atoms[i];
+        }
     }
+    if (data) {
+        XFree(data);
+    }
+    if (on && count < (int)(sizeof(states)/sizeof(states[0]))) {
+        states[count++] = core->net_wm_state_fullscreen;
+    }
+    XChangeProperty(core->display, frame->client, core->net_wm_state,
+                    XA_ATOM, 32, PropModeReplace,
+                    (unsigned char *)states, count);
 }
 
 /* Take the whole screen, or give it back. See wm_frame.h for the contract;

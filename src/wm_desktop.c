@@ -69,6 +69,24 @@ static Window bar_windows[WM_CONFIG_MAX_BARS];
 static int bar_window_count = 0;
 static Window bar_window = None;
 
+/* Which bar the pointer is holding down and dragging, and where the drag
+   started. Bars are override-redirect windows, so the WM never sees a press on
+   one as a move of a client — there is no client — and the drag is ours to keep:
+   the bar moves with the pointer until the button is let go, and then takes the
+   place it was dropped at into the config it is drawn from. */
+static int bar_drag_index = -1;
+static int bar_drag_from_x = 0;
+static int bar_drag_from_y = 0;
+static int bar_drag_bar_x = 0;
+static int bar_drag_bar_y = 0;
+/* The pointer delta is added to the CONFIG corner, not to the rectangle the
+   insets produced. Without these the release read the unchanged config back
+   out of bar_geometry() and put the bar exactly where it had started. */
+static int bar_drag_cfg_x = 0;
+static int bar_drag_cfg_y = 0;
+static int bar_drag_last_x = 0;
+static int bar_drag_last_y = 0;
+
 /* The wallpaper, when the script named one through `gcl_Window.BackgroundImage`
    and wm_image.c has drawn it. It is made the root window's background below,
    so the server paints it into every part of the root it has to paint; the
@@ -519,6 +537,153 @@ static int bar_layout_gap(const WmWidget *widget) {
    becomes words, so the layout below never has to know which kind it is looking
    at — it measures what this produced and draws it. The group box produces
    nothing here: it is icons, not words, and is measured and drawn as icons. */
+/* A live system-monitor widget: CPU usage, GPU usage and a temperature, as
+   one label the bar measures and draws like any other text widget.
+   Nothing here is hardcoded to one vendor: sysfs is tried first (AMD, Intel
+   and NVIDIA all expose something there), and nvidia-smi is only a fallback.
+   A missing sensor is reported as "--" rather than a misleading zero. */
+static int read_int_file(const char *path) {
+    FILE *fp = fopen(path, "r");
+    if (!fp) return -1;
+    int value = -1;
+    if (fscanf(fp, "%d", &value) != 1) value = -1;
+    fclose(fp);
+    return value;
+}
+
+static double system_cpu_percent(void) {
+    static unsigned long prev_total = 0, prev_idle = 0;
+    static int have_prev = 0;
+    static double cached = 0.0;
+    static time_t cached_at = 0;
+    /* Several places ask for the label in one repaint: every SystemMonitor
+       widget, and the editor's live preview on each keystroke. Sampling /proc
+       twice in the same instant gives a near-zero delta, so all but the first
+       caller showed a misleading CPU 0%. Cache each reading for one second —
+       the same cadence the bar redraws on. */
+    time_t now = time(NULL);
+    if (have_prev && cached_at && now - cached_at < 1) return cached;
+    double result = 0.0;
+    FILE *fp = fopen("/proc/stat", "r");
+    if (fp) {
+        char line[256];
+        if (fgets(line, sizeof(line), fp)) {
+            unsigned long f[8] = {0};
+            int n = sscanf(line, "%*s %lu %lu %lu %lu %lu %lu %lu %lu",
+                           &f[0], &f[1], &f[2], &f[3], &f[4], &f[5], &f[6], &f[7]);
+            if (n >= 4) {
+                unsigned long total = 0;
+                for (int i = 0; i < n; i++) total += f[i];
+                /* iowait is idle time too; counting it as work inflated it. */
+                unsigned long idle = f[3] + (n > 4 ? f[4] : 0);
+                if (!have_prev) {
+                    prev_total = total; prev_idle = idle; have_prev = 1;
+                } else {
+                    unsigned long total_delta = total - prev_total;
+                    unsigned long idle_delta = idle - prev_idle;
+                    prev_total = total; prev_idle = idle;
+                    if (total_delta > 0 && idle_delta <= total_delta) {
+                        result = 100.0 * (double)(total_delta - idle_delta) /
+                                 (double)total_delta;
+                    }
+                }
+            }
+        }
+        fclose(fp);
+    }
+    cached = result; cached_at = now;
+    return result;
+}
+
+static int nvidia_query(const char *query) {
+    char cmd[192];
+    snprintf(cmd, sizeof(cmd),
+             "nvidia-smi --query-gpu=%s --format=csv,noheader,nounits 2>/dev/null",
+             query);
+    FILE *fp = popen(cmd, "r");
+    if (!fp) return -1;
+    double value = 0.0;
+    int ok = (fscanf(fp, "%lf", &value) == 1);
+    pclose(fp);
+    return ok ? (int)value : -1;
+}
+
+static int system_gpu_percent(void) {
+    char path[128];
+    for (int card = 0; card < 8; card++) {
+        snprintf(path, sizeof(path),
+                 "/sys/class/drm/card%d/device/gpu_busy_percent", card);
+        int value = read_int_file(path);
+        if (value >= 0) return value;
+    }
+    return nvidia_query("utilization.gpu");
+}
+
+/* hwmon devices name themselves; picking by name matters because machines
+   have several sensors and temp1_input on the wrong chip is just a number. */
+static int hwmon_temperature(int want_gpu) {
+    char path[160], name[64];
+    for (int h = 0; h < 16; h++) {
+        snprintf(path, sizeof(path), "/sys/class/hwmon/hwmon%d/name", h);
+        FILE *fp = fopen(path, "r");
+        if (!fp) continue;
+        name[0] = 0;
+        if (fscanf(fp, "%63s", name) != 1) name[0] = 0;
+        fclose(fp);
+        int gpu_dev = strstr(name, "nvidia") || strstr(name, "amdgpu") ||
+                      strstr(name, "radeon") || strstr(name, "i915") ||
+                      strstr(name, "xe");
+        int cpu_dev = strstr(name, "coretemp") || strstr(name, "k10temp") ||
+                      strstr(name, "zenpower") || strstr(name, "cpu_thermal");
+        if (want_gpu ? !gpu_dev : !cpu_dev) continue;
+        for (int t = 1; t <= 8; t++) {
+            snprintf(path, sizeof(path),
+                     "/sys/class/hwmon/hwmon%d/temp%d_input", h, t);
+            int millidegrees = read_int_file(path);
+            if (millidegrees > 0) return millidegrees / 1000;
+        }
+    }
+    return -1;
+}
+
+static int system_temperature(void) {
+    int value = hwmon_temperature(1);          /* GPU sensor first */
+    if (value < 0) value = nvidia_query("temperature.gpu");
+    if (value < 0) value = hwmon_temperature(0); /* then CPU package */
+    return value;
+}
+
+static void system_monitor_label(const WmWidget *widget, char *out,
+                                 unsigned int size) {
+    (void)widget;
+    /* The label is the same for every SystemMonitor widget and for the editor
+       preview. Sampling it more than once a second wastes a nvidia-smi popen
+       per extra widget and risks torn readings, so build it once and hand out
+       the cached string. */
+    static char cached[96] = "";
+    static time_t cached_at = 0;
+    time_t now = time(NULL);
+    if (cached_at && cached[0] && now - cached_at < 1) {
+        snprintf(out, size, "%s", cached);
+        return;
+    }
+    double cpu = system_cpu_percent();
+    int gpu = system_gpu_percent();
+    int temp = system_temperature();
+    char g[12], t[12];
+    if (gpu >= 0) snprintf(g, sizeof(g), "%d%%", gpu);
+    else snprintf(g, sizeof(g), "--");
+    if (temp >= 0) snprintf(t, sizeof(t), "%dC", temp);
+    else snprintf(t, sizeof(t), "--");
+    snprintf(cached, sizeof(cached), "CPU %.0f%% | GPU %s | Temp %s", cpu, g, t);
+    cached_at = now;
+    snprintf(out, size, "%s", cached);
+}
+
+void wm_system_monitor_label(char *out, unsigned int size) {
+    system_monitor_label(NULL, out, size);
+}
+
 static void bar_widget_label(const WmWidget *widget, char *out,
                              unsigned int size) {
     out[0] = '\0';
@@ -545,6 +710,15 @@ static void bar_widget_label(const WmWidget *widget, char *out,
         break;
     }
     case WM_WIDGET_EMPTY_SPACE:
+        /* A separator is not a widget of its own: it is a non-expanding
+           Space whose Symbol is the mark to draw between two widgets. An
+           expanding space still draws nothing. */
+        if (!widget->expanding && widget->symbol[0]) {
+            snprintf(out, size, "%s", widget->symbol);
+        }
+        break;
+    case WM_WIDGET_SYSTEM_MONITOR:
+        system_monitor_label(widget, out, size);
         break;
     }
 }
@@ -610,7 +784,10 @@ static void desktop_configure_one_bar(WmCore *core, int index,
         /* Override-redirect: the server maps this window without asking the
            manager, so a bar can never be framed, focused or managed. */
         attributes.override_redirect = True;
-        attributes.event_mask = ExposureMask | ButtonPressMask;
+        /* ButtonMotion is what a drag is: the press already went to the bar,
+           so the motion that follows belongs to it and to nobody else. */
+        attributes.event_mask = ExposureMask | ButtonPressMask | ButtonReleaseMask |
+                                 ButtonMotionMask;
         attributes.background_pixel = BlackPixel(core->display, core->screen);
         attributes.border_pixel = 0;
 
@@ -703,6 +880,104 @@ void wm_desktop_lower_bar(WmCore *core) {
     wm_tray_lower(core);
 }
 
+/* The bar a window belongs to, or -1 for anything that is not one. The
+   editor and the drag both need the answer rather than the yes/no the public
+   question gives, because they have to name a bar before they can name a place
+   inside it. */
+void wm_desktop_repaint(WmCore *core);
+
+static int wm_desktop_bar_index(Window window) {
+    if (window == None) {
+        return -1;
+    }
+    for (int i = 0; i < bar_window_count && i < WM_CONFIG_MAX_BARS; i++) {
+        if (bar_windows[i] == window) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+/* Where the bar being dragged is now, and where it started. The start is the
+   bar's own corner as the drag began — which is what a script that never wrote
+   X or Y left it at, and therefore what letting go has to remember rather than
+   the edge Position happened to pick. */
+static void bar_drag_begin(WmCore *core, const XButtonEvent *ev) {
+    if (bar_drag_index < 0 || bar_drag_index >= core->config.bar_count) {
+        return;
+    }
+    int x = 0, y = 0, width = 0, height = 0;
+    bar_geometry(core, &core->config.bars[bar_drag_index], &x, &y, &width,
+                 &height);
+    const WmBar *bar = &core->config.bars[bar_drag_index];
+    int vertical = strcmp(bar->pose, "vertical") == 0;
+    bar_drag_bar_x = x;
+    bar_drag_bar_y = y;
+    bar_drag_last_x = x;
+    bar_drag_last_y = y;
+    /* -1 means the edge chose the corner. Turn it into the real corner BEFORE
+       the insets, so dragging a bar with insets does not shift it twice. */
+    bar_drag_cfg_x = bar->x != -1 ? bar->x : x - (vertical ? 0 : bar->left_empty);
+    bar_drag_cfg_y = bar->y != -1 ? bar->y : y - (vertical ? bar->up_empty : 0);
+    bar_drag_from_x = ev->x_root;
+    bar_drag_from_y = ev->y_root;
+    /* Hold the pointer for the whole drag: otherwise motion stops as soon as
+       the pointer leaves the thin bar, and a fast drag ends half way. */
+    XGrabPointer(core->display, bar_windows[bar_drag_index], False,
+                 ButtonMotionMask | ButtonReleaseMask,
+                 GrabModeAsync, GrabModeAsync, None, None, CurrentTime);
+}
+
+/* Move the bar being dragged by the pointer's motion, and put the result
+   where the config can see it. The delta is taken from where the drag began, so
+   a bar that never named X or Y — and so got its place from Position — moves
+   the way it would have if it had. Letting go writes the place into the config,
+   which is the same place the bar editor saves a bar to, so a moved bar is one
+   the script could have written. */
+static void bar_drag_end(WmCore *core) {
+    if (bar_drag_index < 0) {
+        return;
+    }
+    if (bar_drag_index < core->config.bar_count) {
+        WmBar *bar = &core->config.bars[bar_drag_index];
+        /* Write where the pointer actually left the bar. Reading the config
+           here only gives the position it had before the drag started. */
+        bar->x = bar_drag_cfg_x + (bar_drag_last_x - bar_drag_bar_x);
+        bar->y = bar_drag_cfg_y + (bar_drag_last_y - bar_drag_bar_y);
+        wm_desktop_repaint(core);
+        wm_menu_editor_bar_moved(core);
+    }
+    XUngrabPointer(core->display, CurrentTime);
+    XFlush(core->display);
+    bar_drag_index = -1;
+}
+
+static void bar_drag_motion(WmCore *core, const XMotionEvent *ev) {
+    if (bar_drag_index < 0 || bar_drag_index >= core->config.bar_count) {
+        return;
+    }
+    int x = 0, y = 0, width = 0, height = 0;
+    bar_geometry(core, &core->config.bars[bar_drag_index], &x, &y, &width,
+                 &height);
+    int nx = bar_drag_bar_x + (ev->x_root - bar_drag_from_x);
+    int ny = bar_drag_bar_y + (ev->y_root - bar_drag_from_y);
+    /* Keep at least a strip of the bar reachable. A vertical bar is as tall
+       as the screen, so clamping Y to screen-height would freeze it; on that
+       axis the allowed travel is a negative offset instead. */
+    const int keep = 24;
+    int min_x = width < core->width ? 0 : -(core->width - keep);
+    int min_y = height < core->height ? 0 : -(core->height - keep);
+    int max_x = width < core->width ? core->width - width : 0;
+    int max_y = height < core->height ? core->height - height : 0;
+    if (nx < min_x) nx = min_x;
+    if (ny < min_y) ny = min_y;
+    if (nx > max_x) nx = max_x;
+    if (ny > max_y) ny = max_y;
+    XMoveWindow(core->display, bar_windows[bar_drag_index], nx, ny);
+    bar_drag_last_x = nx;
+    bar_drag_last_y = ny;
+}
+
 /* Whether a window is one of the desktop's own bars. The menu asks this before
    it decides whether a window on screen is an open program or the desktop's
    furniture: a bar is the latter, and must never be listed or closed as if it
@@ -791,7 +1066,18 @@ static void bar_draw_horizontal(WmCore *core, const WmBar *bar, Window window,
                 widths[i] = 0;
                 flexible_count++;
             } else {
+                /* A fixed Space may carry a Symbol, i.e. be a separator.
+                   Horizontal is its width in pixels, but a symbol that does
+                   not fit would be clipped away, so the mark's own width is
+                   a floor for the cell. */
                 widths[i] = widget->horizontal;
+                if (labels[i][0] && fonts[i]) {
+                    int room = wm_style_text_width(core->display, fonts[i],
+                                                   labels[i]) + 2*WM_BAR_PADDING;
+                    if (room > widths[i]) {
+                        widths[i] = room;
+                    }
+                }
                 needed += widths[i];
             }
         } else if (widget->kind == WM_WIDGET_GROUP_BOX) {
@@ -801,6 +1087,8 @@ static void bar_draw_horizontal(WmCore *core, const WmBar *bar, Window window,
                never come. The thickness it is measured against is the bar's
                own height, so the icons it counts and the icons it later draws
                are the same size. */
+            wm_tray_set_separator(core, widget->separator,
+                                  widget->separator_color, widget->foreground);
             widths[i] = wm_tray_extent(core, height);
             needed += widths[i];
         } else if (widget->kind == WM_WIDGET_CURRENT_LAYOUT) {
@@ -847,8 +1135,12 @@ static void bar_draw_horizontal(WmCore *core, const WmBar *bar, Window window,
             width = 0;
         }
 
+        /* A widget added by the editor has empty colours on purpose, so the
+           GnuChanSettings theme decides them. The panel fallback matches what
+           the loader writes for a themed widget; falling back to the strip's
+           background made new cells a different shade from the rest of the bar. */
         unsigned long background = bar_colour(core, widget->background,
-                                              strip_colour);
+                                              core->style.panel);
         XSetForeground(core->display, core->gc, background);
         XFillRectangle(core->display, canvas, core->gc,
                        x, 0, (unsigned int)width, (unsigned int)height);
@@ -890,6 +1182,8 @@ static void bar_draw_horizontal(WmCore *core, const WmBar *bar, Window window,
                right colour, both of which are done above. The colour the cell
                was filled with is what the dock is given, so the strip behind
                the icons is the bar's own strip. */
+            wm_tray_set_separator(core, widget->separator,
+                                  widget->separator_color, widget->foreground);
             wm_tray_place(core, window, 0 /* horizontal */, x, 0,
                           width, height, background);
         } else if (labels[i][0] && fonts[i]) {
@@ -967,7 +1261,15 @@ static void bar_draw_vertical(WmCore *core, const WmBar *bar, Window window,
                 extents[i] = 0;
                 flexible_count++;
             } else {
+                /* The vertical bar's fixed Space works the same way: its
+                   symbol gets at least one line of room along the bar. */
                 extents[i] = widget->horizontal;
+                if (labels[i][0]) {
+                    int line = fonts[i] ? fonts[i]->ascent+fonts[i]->descent : 16;
+                    if (line > extents[i]) {
+                        extents[i] = line;
+                    }
+                }
                 needed += extents[i];
             }
         } else if (widget->kind == WM_WIDGET_GROUP_BOX) {
@@ -976,6 +1278,8 @@ static void bar_draw_vertical(WmCore *core, const WmBar *bar, Window window,
                measured against the bar's WIDTH here, which is its thickness on
                a bar that runs top to bottom — the same rule the horizontal
                case follows with the other axis. */
+            wm_tray_set_separator(core, widget->separator,
+                                  widget->separator_color, widget->foreground);
             extents[i] = wm_tray_extent(core, width);
             needed += extents[i];
         } else if (widget->kind == WM_WIDGET_CURRENT_LAYOUT) {
@@ -1006,8 +1310,12 @@ static void bar_draw_vertical(WmCore *core, const WmBar *bar, Window window,
             extent = 0;
         }
 
+        /* A widget added by the editor has empty colours on purpose, so the
+           GnuChanSettings theme decides them. The panel fallback matches what
+           the loader writes for a themed widget; falling back to the strip's
+           background made new cells a different shade from the rest of the bar. */
         unsigned long background = bar_colour(core, widget->background,
-                                              strip_colour);
+                                              core->style.panel);
         XSetForeground(core->display, core->gc, background);
         XFillRectangle(core->display, canvas, core->gc,
                        0, y, (unsigned int)width, (unsigned int)extent);
@@ -1035,6 +1343,8 @@ static void bar_draw_vertical(WmCore *core, const WmBar *bar, Window window,
             /* The tray, as on a horizontal bar: placed over this cell, its
                icons laid out by the tray itself in the direction the bar runs.
                Nothing is drawn here — the icons are other processes' windows. */
+            wm_tray_set_separator(core, widget->separator,
+                                  widget->separator_color, widget->foreground);
             wm_tray_place(core, window, 1 /* vertical */, 0, y,
                           width, extent, background);
         } else if (labels[i][0] && fonts[i]) {
@@ -1237,6 +1547,33 @@ static void desktop_event(WmCore *core, XEvent *event) {
             desktop_bar(core);
             return;
         }
+        /* A press with the left button on a bar is a drag, and only a drag. The
+           bar is the desktop's own window rather than a frame, so the manager —
+           this module — is what answers the press, and what answers it is the
+           thing that moves the bar. The rest of the button is left alone: there
+           is nothing on a bar that is not furniture, and a left click on a bar
+           that is not a drag (a bar with nothing to grab) has nowhere to go. */
+        if (event->type == ButtonPress && event->xbutton.button == Button1) {
+            int index = wm_desktop_bar_index(event->xbutton.window);
+            if (index >= 0) {
+                bar_drag_index = index;
+                bar_drag_begin(core, &event->xbutton);
+            }
+            return;
+        }
+        if (event->type == ButtonRelease && event->xbutton.button == Button1) {
+            if (bar_drag_index >= 0) {
+                bar_drag_end(core);
+            }
+            return;
+        }
+        if (event->type == MotionNotify && bar_drag_index >= 0) {
+            int index = wm_desktop_bar_index(event->xmotion.window);
+            if (index == bar_drag_index) {
+                bar_drag_motion(core, &event->xmotion);
+            }
+            return;
+        }
         /* A press on the bar is not this module's business any more. The one
            thing on the bar that was a target was a window's icon, and the
            icons are the tray's now: they are windows of their own, so a click
@@ -1277,6 +1614,10 @@ static void desktop_event(WmCore *core, XEvent *event) {
     }
 }
 
+/* Whether any bar the config asks for holds a live system monitor — declared
+   ahead of the tick that asks for it, which lives just below. */
+static int wm_desktop_bar_has_system_monitor(const WmCore *core);
+
 /* The idle work of the desktop: keep the clock moving.
  *
  * The config is deliberately not looked at here. Reloading is the reload key's
@@ -1304,11 +1645,43 @@ static void desktop_tick(WmCore *core) {
         desktop_bar(core);
     }
 
+    /* A bar holding a live system monitor repaints on every tick: the label it
+       shows is CPU, GPU and temperature read from the machine, and it has to be
+       redrawn to say anything new. The tick is already there for the clock, so
+       the monitor rides it rather than growing a second timer. */
+    if (wm_desktop_bar_has_system_monitor(core)) {
+        desktop_bar(core);
+    }
+
+    /* Keep the editor's monitor preview on the same readings. */
+    wm_menu_editor_tick(core);
+
     /* Nothing is raised here on purpose. The bar only has to go back on top
        when something has been put above it, and that is a moment — a window
        raised or mapped — not an interval. Raising it here as well would
        restack the desktop every half second for no reason, and each restack
        is a repaint of whatever is under the bar. */
+}
+
+/* Whether any bar the config asks for holds a live system monitor — the widget
+   a new bar is given when the user asks for one in the bar editor. A session
+   with no such widget repaints on the clock alone, which is all it ever did. */
+static int wm_desktop_bar_has_system_monitor(const WmCore *core) {
+    if (core->config.bar_count < 0) {
+        return 0;
+    }
+    for (int i = 0; i < core->config.bar_count && i < WM_CONFIG_MAX_BARS; i++) {
+        const WmBar *bar = &core->config.bars[i];
+        if (!bar->present) {
+            continue;
+        }
+        for (int w = 0; w < bar->widget_count && w < WM_CONFIG_MAX_WIDGETS; w++) {
+            if (bar->widgets[w].kind == WM_WIDGET_SYSTEM_MONITOR) {
+                return 1;
+            }
+        }
+    }
+    return 0;
 }
 
 static void desktop_cleanup(WmCore *core) {

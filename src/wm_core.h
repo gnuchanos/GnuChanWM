@@ -16,7 +16,6 @@
 #include "wm_frame.h"
 #include "wm_config.h"
 #include "wm_workspace.h"
-#include "wm_compositor.h"
 
 /* The window state the core selects on the root. */
 #define WM_EVENT_MASK (SubstructureRedirectMask | SubstructureNotifyMask | \
@@ -59,6 +58,7 @@ struct WmCore {
        never see its own writes. */
     Atom net_wm_state;
     Atom net_wm_state_fullscreen;
+    Atom net_wm_state_focused;
     /* The workspace rectangle, and the two properties a dock uses to reserve
        space of its own (_NET_WM_STRUT and its per-edge-spans variant). The
        workarea is published on the root and recomputed whenever a bar, a dock
@@ -195,6 +195,16 @@ void wm_focus_sanitize(WmCore *core);
 /* wm_manage.c — re-draws a window's border in the focused/unfocused colour. */
 void wm_manage_frame(WmCore *core, Window window);
 
+/* wm_manage.c — frame a window the manager made for its own UI. A client's map
+   comes back as a MapRequest and manage_map() frames it; a window mapped by the
+   manager itself only produces a MapNotify, so the bar editor asks here to be
+   given the same frame and title bar a client would have got. */
+void wm_manage_adopt(WmCore *core, Window window);
+
+/* Repaint the bar editor when its live preview needs fresh readings. */
+void wm_menu_editor_tick(WmCore *core);
+void wm_menu_editor_bar_moved(WmCore *core);
+
 /* --- the module entry points, one per file -------------------------------- */
 extern const WmModule wm_manage_module;   /* wm_manage.c  */
 extern const WmModule wm_focus_module;    /* wm_focus.c   */
@@ -210,7 +220,6 @@ extern const WmModule wm_workspace_module;/* wm_workspace.c   */
 extern const WmModule wm_input_module;    /* wm_input.c   */
 extern const WmModule wm_tray_module;     /* wm_tray.c    */
 extern const WmModule wm_switcher_module; /* wm_switcher.c */
-extern const WmModule wm_compositor_module;/* wm_compositor.c */
 extern const WmModule wm_randr_module;    /* wm_randr.c    */
 
 /* wm_menu.c — open the desktop's menu at a point on the screen, and say
@@ -218,6 +227,7 @@ extern const WmModule wm_randr_module;    /* wm_randr.c    */
    to a button rather than something the menu module can only do to itself. */
 void wm_menu_open(WmCore *core, int root_x, int root_y);
 int  wm_menu_is_open(void);
+int  wm_menu_edit_mode(void);
 
 /* wm_config_file.c — the window a message is shown in, or None when none is
    up. Read by the menu's logout walk, which must skip the windows this
