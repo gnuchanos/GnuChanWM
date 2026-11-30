@@ -20,7 +20,12 @@
  * window it opens reaches this manager later, as a MapRequest, through the
  * loop that is by then running.
  */
+#include <ctype.h>
+#include <dirent.h>
 #include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
 
 #include "wm_config.h"
 #include "wm_core.h"
@@ -50,6 +55,63 @@ static void start_autostart(const WmCore *core) {
     }
 }
 
+static char *trim_ws(char *s) {
+    while (*s && isspace((unsigned char)*s)) s++;
+    char *e = s + strlen(s);
+    while (e > s && isspace((unsigned char)e[-1])) e--;
+    *e = '\0';
+    return s;
+}
+
+static void start_xdg_autostart(void) {
+    const char *home = getenv("HOME");
+    if (!home || !*home) return;
+    char dirpath[1024];
+    snprintf(dirpath, sizeof(dirpath), "%s/.config/autostart", home);
+    DIR *dir = opendir(dirpath);
+    if (!dir) return;
+    struct dirent *ent;
+    while ((ent = readdir(dir)) != NULL) {
+        size_t nlen = strlen(ent->d_name);
+        if (nlen < 9 || strcmp(ent->d_name + nlen - 8, ".desktop") != 0) continue;
+        char path[1200];
+        snprintf(path, sizeof(path), "%s/%s", dirpath, ent->d_name);
+        FILE *f = fopen(path, "r");
+        if (!f) continue;
+        char line[1024];
+        char exec[1024] = {0};
+        int hidden = 0;
+        int enabled = 1;
+        int in_desktop = 0;
+        while (fgets(line, sizeof(line), f)) {
+            char *s = trim_ws(line);
+            if (s[0] == '#' || s[0] == '\0') continue;
+            if (s[0] == '[') {
+                in_desktop = (strcmp(s, "[Desktop Entry]") == 0);
+                continue;
+            }
+            if (!in_desktop) continue;
+            if (strncmp(s, "Exec=", 5) == 0) {
+                snprintf(exec, sizeof(exec), "%s", trim_ws(s + 5));
+            } else if (strncmp(s, "Hidden=", 7) == 0) {
+                char *v = trim_ws(s + 7);
+                hidden = (strcmp(v, "true") == 0 || strcmp(v, "1") == 0);
+            } else if (strncmp(s, "X-GNOME-Autostart-enabled=", 27) == 0) {
+                char *v = trim_ws(s + 27);
+                enabled = !(strcmp(v, "false") == 0 || strcmp(v, "0") == 0);
+            }
+        }
+        fclose(f);
+        if (hidden || !enabled || !exec[0]) continue;
+        if (wm_spawn_command_once(exec) != 0) {
+            fprintf(stderr, "gnuchanwm: xdg autostart: could not start '%s' (%s)\n", exec, ent->d_name);
+        } else {
+            fprintf(stderr, "gnuchanwm: xdg autostart: started/kept '%s' (%s)\n", exec, ent->d_name);
+        }
+    }
+    closedir(dir);
+}
+
 static int autostart_init(WmCore *core) {
     if (wm_spawn_terminal() != 0) {
         /* Not fatal. A machine with no terminal installed, or one whose
@@ -73,6 +135,7 @@ static int autostart_init(WmCore *core) {
        server above all, so it is running before the first program that might
        notify does. */
     start_autostart(core);
+    start_xdg_autostart();
     return 0;
 }
 
