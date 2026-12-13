@@ -43,9 +43,9 @@
  * boyutuna buyutur. WM her karede geri alirsa oyunla saniyede ~60 kez
  * cekisir ("titreme / yukari asagi oynama / performans bitiyor" hatasi).
  *
- * BU YUZDEN fullscreen pencerenin ConfigureRequest'i KOSULSUZ REDDEDILIR.
- * Oyun hic hareket edemez; chrome gorunur kalir ve cekisme olmaz.
- * "if (wm_frame_is_fullscreen(frame)) return;" satirini KALDIRMA.
+ * BU YUZDEN fullscreen pencerenin geometri ConfigureRequest'i REDDEDILIR.
+ * Oyun kendi konumunu/boyutunu degistiremez; chrome gorunur kalir ve cekisme
+ * olmaz. Stacking istegi geometri degisikliginden bagimsiz ele alinabilir.
  * ============================================================================
  */
 #include <stdio.h>
@@ -57,6 +57,7 @@
 
 #include "wm_core.h"
 #include "wm_frame.h"
+#include "wm_frame_internal.h"
 
 /* Whether a window asks not to be managed. A dock or a splash is the program
    telling us it is not a normal client window; a panel with a title bar drawn
@@ -170,44 +171,46 @@ static int manage_is_unmanaged_type(WmCore *core, Window window) {
     return 0;
 }
 
-/* The fullscreen state a client opened with.
+static void manage_set_modal(WmCore *core, WmFrame *frame, int modal) {
+    if (frame->modal == modal) {
+        return;
+    }
+
+    frame->modal = modal;
+    wm_frame_sync_modal_shields(core);
+    if (modal) {
+        wm_frame_raise(core, frame);
+        wm_focus_set(core, frame->client);
+    } else if (core->focused == frame->client &&
+               frame->transient_for != None) {
+        WmFrame *parent = wm_frame_find(core, frame->transient_for);
+        if (parent) {
+            wm_focus_set(core, parent->client);
+        }
+    }
+}
+
+/* The window states a client opened with.
  *
- * A client may set _NET_WM_STATE_FULLSCREEN on itself BEFORE it is mapped — a
- * game that knows it wants the whole screen does exactly this — and the
- * property is then already there when the frame is made. Reading it here is
- * what keeps that window from opening with a title bar for one frame and then
- * jumping to fullscreen when the ClientMessage arrives: the two would be
- * indistinguishable on screen from the flicker this whole change exists to
- * remove.
+ * A client may set _NET_WM_STATE before it is mapped. Read fullscreen and
+ * modal states together so the initial focus decision already knows whether a
+ * transient dialog must keep focus from its parent.
  *
  * The property is read through XA_ATOM, which is what the protocol says the
  * _NET_WM_STATE list is made of. */
-static void manage_read_fullscreen_hint(WmCore *core, WmFrame *frame) {
-    Atom actual_type = None;
-    int actual_format = 0;
-    unsigned long items = 0;
-    unsigned long after = 0;
-    unsigned char *data = NULL;
-    int wanted = 0;
-
-    if (XGetWindowProperty(core->display, frame->client, core->net_wm_state,
-                           0, 32, False, XA_ATOM, &actual_type, &actual_format,
-                           &items, &after, &data) == Success) {
-        if (data && actual_type == XA_ATOM && actual_format == 32) {
-            Atom *atoms = (Atom *)data;
-            for (unsigned long i = 0; i < items; i++) {
-                if (atoms[i] == core->net_wm_state_fullscreen) {
-                    wanted = 1;
-                    break;
-                }
-            }
-        }
-        if (data) {
-            XFree(data);
-        }
+static void manage_read_state_hints(WmCore *core, WmFrame *frame) {
+    int fullscreen = 0;
+    int modal = 0;
+    if (wm_state_has_atom(core, frame->client,
+                          core->net_wm_state_fullscreen, &fullscreen) != 0 ||
+        wm_state_has_atom(core, frame->client,
+                          core->net_wm_state_modal, &modal) != 0) {
+        return;
     }
 
-    if (wanted) {
+    frame->modal = modal;
+    wm_frame_sync_modal_shields(core);
+    if (fullscreen) {
         wm_frame_set_fullscreen(core, frame, 1);
     }
 }
@@ -243,9 +246,8 @@ static void manage_map(WmCore *core, Window window) {
             "fullscreen-hint read next)\n",
             (unsigned long)window, frame->client_width, frame->client_height);
 
-    /* A game that opened already asking for the whole screen is given it now,
-       before the window is on screen, rather than one frame later. */
-    manage_read_fullscreen_hint(core, frame);
+    /* Initial fullscreen and modal states are read before focus is assigned. */
+    manage_read_state_hints(core, frame);
 
     wm_focus_set(core, window);
 }
@@ -344,8 +346,22 @@ static void manage_active_message(WmCore *core, XClientMessageEvent *message) {
     wm_frame_activate(core, frame);
 }
 
-static void manage_state_message(WmCore *core, XClientMessageEvent *message) {
-    if (message->message_type != core->net_wm_state) {
+static void manage_close_message(WmCore *core, XClientMessageEvent *message) {
+    if (message->message_type != core->net_close_window ||
+        message->format != 32) {
+        return;
+    }
+
+    WmFrame *frame = wm_frame_find(core, message->window);
+    if (frame) {
+        wm_frame_close_at(core, frame, (Time)message->data.l[0]);
+    }
+}
+
+static void manage_change_state_message(WmCore *core,
+                                        XClientMessageEvent *message) {
+    if (message->message_type != core->wm_change_state ||
+        message->format != 32) {
         return;
     }
 
@@ -354,60 +370,100 @@ static void manage_state_message(WmCore *core, XClientMessageEvent *message) {
         return;
     }
 
-    /* Only a request that NAMES fullscreen is acted on. A client may ask for
-       another state in the same message — above, below, sticky — and those are
-       not ones this desktop has an answer for, so the request is dropped
-       rather than half-honoured. */
-    Atom wanted = (Atom)message->data.l[1];
-    if (wanted != core->net_wm_state_fullscreen) {
+    if (message->data.l[0] == IconicState) {
+        wm_frame_minimize(core, frame);
+    } else if (message->data.l[0] == NormalState) {
+        wm_frame_activate(core, frame);
+    }
+}
+
+static void manage_state_message(WmCore *core, XClientMessageEvent *message) {
+    if (message->message_type != core->net_wm_state ||
+        message->format != 32) {
+        return;
+    }
+
+    WmFrame *frame = wm_frame_find(core, message->window);
+    if (!frame) {
         return;
     }
 
     long action = message->data.l[0];
-    int on;
-    if (action == 0) {
-        on = 0;                                     /* remove  */
-    } else if (action == 1) {
-        on = 1;                                     /* add     */
-    } else {
-        on = !wm_frame_is_fullscreen(frame);        /* toggle  */
+    if (action < 0 || action > 2) {
+        return;
     }
-    wm_frame_set_fullscreen(core, frame, on);
+
+    Atom requested[2] = {
+        (Atom)message->data.l[1],
+        (Atom)message->data.l[2],
+    };
+    for (int i = 0; i < 2; i++) {
+        if (requested[i] == None || (i == 1 && requested[i] == requested[0])) {
+            continue;
+        }
+
+        if (requested[i] == core->net_wm_state_fullscreen) {
+            int on = action == 0 ? 0
+                     : action == 1 ? 1
+                                   : !wm_frame_is_fullscreen(frame);
+            wm_frame_set_fullscreen(core, frame, on);
+        } else if (requested[i] == core->net_wm_state_modal) {
+            int on = action == 0 ? 0
+                     : action == 1 ? 1
+                                   : !frame->modal;
+            if (wm_state_set_atom(core, frame->client,
+                                  core->net_wm_state_modal, on) == 0) {
+                manage_set_modal(core, frame, on);
+            }
+        }
+    }
 }
 
 static void manage_configure(WmCore *core, XConfigureRequestEvent *request) {
     WmFrame *frame = wm_frame_find(core, request->window);
 
     if (frame) {
-        /* A FULLSCREEN window's geometry is refused outright, and this is what
-           stops a game shaking its own title bar.
+        int size_requested = (request->value_mask & (CWWidth | CWHeight)) != 0;
+        int geometry_locked = wm_frame_is_fullscreen(frame) || frame->scaled;
 
-           The frame redirects structure (see the SubstructureRedirectMask in
-           wm_frame_create), so a client's own XMoveWindow/XResizeWindow arrives
-           here as a ConfigureRequest instead of being applied by the server. A
-           Wine fullscreen game re-asserts its own geometry every drawn frame —
-           it moves itself to the screen corner and sizes itself to the screen,
-           believing it is an ordinary window on the root. Applying that would
-           put the client over the frame's title bar and border and stretch the
-           container to the screen; refusing it leaves the client where the
-           manager put it, so the chrome stays visible and nothing flickers.
-           The size a fullscreen window has is the resolution the game chose by
-           changing the display mode (wm_frame_set_fullscreen_size), and it is
-           not changed here. */
-        if (wm_frame_is_fullscreen(frame)) {
-            return;
-        }
-
-        /* A managed window does not get to place itself: its position on the
-           screen belongs to the frame, and a client that moved itself would
-           slide out from under its own title bar. Only the size is taken. */
-        if (request->value_mask & (CWWidth | CWHeight)) {
+        /* Position and client border width belong to the frame. Fullscreen
+           clients also cannot resize themselves over the chrome, and scaled
+           clients keep the source size their picture is drawn from. */
+        if (size_requested && !geometry_locked) {
             int width = (request->value_mask & CWWidth)
                             ? request->width : frame->client_width;
             int height = (request->value_mask & CWHeight)
                              ? request->height : frame->client_height;
             wm_frame_resize(core, frame, width, height);
         }
+
+        /* ConfigureRequest sibling IDs refer to clients before reparenting.
+           Restack their root-level frames instead, and ignore siblings that
+           are not managed peers or that name the requesting client itself. */
+        if ((request->value_mask & CWStackMode) &&
+            request->detail >= Above && request->detail <= Opposite) {
+            WmFrame *sibling = NULL;
+            if (request->value_mask & CWSibling) {
+                sibling = wm_frame_find(core, request->above);
+            }
+            if (!(request->value_mask & CWSibling) ||
+                (sibling && sibling != frame)) {
+                wm_frame_configure_stack(core, frame, sibling,
+                                         request->detail);
+            }
+        }
+
+        /* Refused geometry needs a synthetic ConfigureNotify so toolkits do
+           not keep waiting for a position or border change the WM owns.
+           Accepted resizes already notify from wm_frame_resize(). */
+        int placement_refused =
+            (request->value_mask & (CWX | CWY | CWBorderWidth)) != 0;
+        int resize_applied = size_requested && !geometry_locked;
+        if ((placement_refused || (size_requested && geometry_locked)) &&
+            !resize_applied) {
+            frame_notify_configure(core, frame);
+        }
+        XFlush(core->display);
         return;
     }
 
@@ -428,29 +484,33 @@ static void manage_configure(WmCore *core, XConfigureRequestEvent *request) {
 }
 
 static void manage_unmap(WmCore *core, Window window) {
-    /* A reparented client is unmapped by the server as part of being
-       reparented. That unmap is ours, not the program hiding itself, and
-       dropping the frame for it would destroy the title bar of a window that
-       is still running. */
-    if (core->ignore_unmaps > 0) {
-        core->ignore_unmaps--;
-        return;
-    }
-
-    /* The same unmap is reported twice — once through the root's substructure
-       and once through the window's own structure — because both are selected.
-       Only the first is the real one, and after reparenting the client is
-       mapped again inside its frame, so a window that is still viewable here
-       is the duplicate and is left alone. Without this the title bar would be
-       destroyed the moment it was created. */
-    XWindowAttributes attributes;
-    if (XGetWindowAttributes(core->display, window, &attributes) &&
-        attributes.map_state == IsViewable) {
-        return;
-    }
-
     WmFrame *frame = wm_frame_find(core, window);
-    if (frame && !frame->dragging) {
+    if (!frame) {
+        return;
+    }
+
+    /* A reparented client is unmapped by the server as part of being
+       reparented. Both notifications are ours, not the program's; consume
+       only this client's pending notifications so another client's event
+       cannot discard them. */
+    if (frame->ignore_unmaps > 0) {
+        frame->ignore_unmaps--;
+        return;
+    }
+
+    /* A client may unmap and remap before both notifications are processed.
+       In that case the stale unmap must not withdraw its now-visible frame. */
+    XWindowAttributes attributes;
+    if (!XGetWindowAttributes(core->display, window, &attributes)) {
+        /* DestroyNotify owns removal of a client that vanished before this
+           query. Do not try to reparent a dead X window from its stale unmap. */
+        return;
+    }
+    if (attributes.map_state == IsViewable) {
+        return;
+    }
+
+    if (!frame->dragging) {
         wm_frame_destroy(core, frame, 0);
     }
 }
@@ -473,6 +533,16 @@ static void manage_property(WmCore *core, XPropertyEvent *event) {
         return;
     }
 
+    if (event->atom == XA_WM_TRANSIENT_FOR) {
+        wm_frame_update_transient(core, frame);
+        return;
+    }
+    if (event->atom == XA_WM_HINTS ||
+        event->atom == wm_atom(core, "WM_CLIENT_LEADER")) {
+        wm_frame_update_hints(core, frame);
+        return;
+    }
+
     /* A client may set _NET_WM_STATE itself instead of sending the message,
        and the protocol allows both. Reading the property again is what keeps a
        client that took that path from being held at the wrong size, and it is
@@ -481,29 +551,14 @@ static void manage_property(WmCore *core, XPropertyEvent *event) {
        bar back sets the property to the empty list, and there is no message
        coming. */
     if (event->atom == core->net_wm_state) {
-        Atom actual_type = None;
-        int actual_format = 0;
-        unsigned long items = 0;
-        unsigned long after = 0;
-        unsigned char *data = NULL;
-        int wanted = 0;
-
-        if (XGetWindowProperty(core->display, frame->client, core->net_wm_state,
-                               0, 32, False, XA_ATOM, &actual_type,
-                               &actual_format, &items, &after,
-                               &data) == Success) {
-            if (data && actual_type == XA_ATOM && actual_format == 32) {
-                Atom *atoms = (Atom *)data;
-                for (unsigned long i = 0; i < items; i++) {
-                    if (atoms[i] == core->net_wm_state_fullscreen) {
-                        wanted = 1;
-                        break;
-                    }
-                }
-            }
-            if (data) {
-                XFree(data);
-            }
+        int wanted_fullscreen = 0;
+        int wanted_modal = 0;
+        if (wm_state_has_atom(core, frame->client,
+                              core->net_wm_state_fullscreen,
+                              &wanted_fullscreen) != 0 ||
+            wm_state_has_atom(core, frame->client, core->net_wm_state_modal,
+                              &wanted_modal) != 0) {
+            return;
         }
 
         /* ONLY WHEN IT DIFFERS from the state the frame already holds.
@@ -524,8 +579,11 @@ static void manage_property(WmCore *core, XPropertyEvent *event) {
          * the frame already is, there is nothing to change and nothing to
          * write, and the cycle stops after the single answer the client was
          * waiting for. */
-        if (wanted != wm_frame_is_fullscreen(frame)) {
-            wm_frame_set_fullscreen(core, frame, wanted);
+        if (wanted_modal != frame->modal) {
+            manage_set_modal(core, frame, wanted_modal);
+        }
+        if (wanted_fullscreen != wm_frame_is_fullscreen(frame)) {
+            wm_frame_set_fullscreen(core, frame, wanted_fullscreen);
         }
     }
 }
@@ -579,8 +637,15 @@ static void manage_event(WmCore *core, XEvent *event) {
         manage_property(core, &event->xproperty);
         break;
     case ClientMessage:
-        if (event->xclient.message_type == core->net_active_window) {
+        if (event->xclient.message_type == core->net_request_frame_extents &&
+            event->xclient.format == 32) {
+            wm_frame_request_extents(core, event->xclient.window);
+        } else if (event->xclient.message_type == core->net_active_window) {
             manage_active_message(core, &event->xclient);
+        } else if (event->xclient.message_type == core->net_close_window) {
+            manage_close_message(core, &event->xclient);
+        } else if (event->xclient.message_type == core->wm_change_state) {
+            manage_change_state_message(core, &event->xclient);
         } else if (event->xclient.message_type == core->wm_protocols &&
                    (Atom)event->xclient.data.l[0] == core->wm_delete_window) {
             WmFrame *frame = wm_frame_find(core, event->xclient.window);

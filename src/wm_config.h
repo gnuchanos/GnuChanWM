@@ -348,6 +348,7 @@ typedef struct WmConfig {
     WmMouseAction mouse_middle;
     WmMouseAction mouse_scroll_up;
     WmMouseAction mouse_scroll_down;
+    int focus_follows_mouse;
 
     /* The touchpad, applied to the running X server by wm_input.c through
        xinput. They are the four settings libinput actually exposes as

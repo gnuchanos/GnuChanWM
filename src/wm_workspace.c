@@ -118,6 +118,7 @@ void wm_workspace_apply(WmCore *core) {
         }
     }
 
+    wm_frame_sync_modal_shields(core);
     XFlush(core->display);
 }
 
@@ -169,9 +170,7 @@ static void workspace_focus_stay(WmCore *core, int workspace) {
     } else {
         /* Nothing here to focus: the keyboard goes to the root, which is where
            it starts and where the key grabs still reach this manager. */
-        core->focused = 0;
-        XSetInputFocus(core->display, core->root, RevertToPointerRoot,
-                       CurrentTime);
+        wm_focus_clear(core);
     }
 }
 
@@ -288,6 +287,7 @@ void wm_workspace_move(WmCore *core, int workspace) {
        again and the mark has done its job. */
     frame->workspace = workspace;
     frame->moved = 1;
+    wm_frame_follow_transients(core, frame);
     /* The client's own desktop property is updated with it, so a dock reading
        _NET_WM_DESKTOP sees the window on the desk it was sent to and not on
        the one it left. */

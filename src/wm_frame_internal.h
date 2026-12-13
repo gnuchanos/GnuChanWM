@@ -23,8 +23,8 @@
 
 #include "wm_frame.h"
 
-/* The steps a client asks to be resized in, read from WM_NORMAL_HINTS: a base
-   size and an increment, so a terminal is only ever resized by whole cells. */
+/* The bounds, increments and aspect interval a client publishes through
+   WM_NORMAL_HINTS. */
 typedef struct WmSizeHints {
     int base_width;
     int base_height;
@@ -32,6 +32,13 @@ typedef struct WmSizeHints {
     int height_inc;
     int min_width;
     int min_height;
+    int max_width;
+    int max_height;
+    int min_aspect_x;
+    int min_aspect_y;
+    int max_aspect_x;
+    int max_aspect_y;
+    int win_gravity;
 } WmSizeHints;
 
 /* Put the frame's own numbers onto the frame window and the client inside it,
@@ -44,10 +51,15 @@ void frame_apply(WmCore *core, WmFrame *frame);
    it hears. Nothing is sent to a scaled window, which was never resized. */
 void frame_notify_configure(WmCore *core, WmFrame *frame);
 
-/* Read the client's resize steps, and the size nearest to `value` they allow
-   (`base` is where the increments count from, `minimum` is the floor). */
+/* Read the client's size constraints, then select a width/height pair. Zero
+   optional bounds mean unspecified; snap_down is used by maximize so the
+   result stays within the available workarea. */
 void frame_read_size_hints(WmCore *core, WmFrame *frame, WmSizeHints *hints);
-int frame_hint_size(int value, int base, int increment, int minimum);
+void frame_hint_geometry(int *width, int *height, const WmSizeHints *hints,
+                         int min_width, int min_height, int max_width,
+                         int max_height, int snap_down);
+void frame_size_limits(WmCore *core, const WmFrame *frame,
+                       int *max_width, int *max_height);
 
 /* Hold a frame's client to the screen, or to the workarea less the chrome, so
    a window never has an edge past the place X keeps pixels for. A MAXIMISED

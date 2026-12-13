@@ -9,6 +9,8 @@
 #include "wm_core.h"
 #include "wm_frame_geometry.h"
 
+#include <X11/Xutil.h>
+
 /* --- geometry -------------------------------------------------------------
  * All of it is computed from the client's size, so there is one place that
  * decides what a frame looks like and every other function asks it. */
@@ -47,6 +49,85 @@ int frame_width(const WmFrame *frame) {
 
 int frame_height(const WmFrame *frame) {
     return frame->client_height + frame_title_of(frame) + frame_border_of(frame);
+}
+
+static int gravity_x_offset(int gravity, int width) {
+    switch (gravity) {
+    case NorthGravity:
+    case CenterGravity:
+    case SouthGravity:
+        return width / 2;
+    case NorthEastGravity:
+    case EastGravity:
+    case SouthEastGravity:
+        return width;
+    default:
+        return 0;
+    }
+}
+
+static int gravity_y_offset(int gravity, int height) {
+    switch (gravity) {
+    case WestGravity:
+    case CenterGravity:
+    case EastGravity:
+        return height / 2;
+    case SouthWestGravity:
+    case SouthGravity:
+    case SouthEastGravity:
+        return height;
+    default:
+        return 0;
+    }
+}
+
+void frame_preserve_gravity(WmFrame *frame, int gravity, int old_x, int old_y,
+                            int old_border, int old_title,
+                            int old_client_width, int old_client_height) {
+    int old_anchor_x = old_x + old_border +
+                       gravity_x_offset(gravity, old_client_width);
+    int old_anchor_y = old_y + old_title +
+                       gravity_y_offset(gravity, old_client_height);
+
+    frame->x = old_anchor_x - frame_border_of(frame) -
+               gravity_x_offset(gravity, frame->client_width);
+    frame->y = old_anchor_y - frame_title_of(frame) -
+               gravity_y_offset(gravity, frame->client_height);
+}
+
+void frame_initial_position(WmFrame *frame, long hint_flags, int hint_x,
+                            int hint_y, const WmFrame *transient_parent,
+                            int fallback_x, int fallback_y) {
+    if (hint_flags & (USPosition | PPosition)) {
+        frame->x = hint_x - frame_border_of(frame);
+        frame->y = hint_y - frame_title_of(frame);
+    } else if (transient_parent) {
+        frame->x = transient_parent->x +
+                   (frame_width(transient_parent) - frame_width(frame)) / 2;
+        frame->y = transient_parent->y +
+                   (frame_height(transient_parent) - frame_height(frame)) / 2;
+    } else {
+        frame->x = fallback_x;
+        frame->y = fallback_y;
+    }
+}
+
+void frame_clamp_position_to_area(WmFrame *frame, int area_x, int area_y,
+                                  int area_width, int area_height) {
+    if (frame_width(frame) <= area_width &&
+        frame->x + frame_width(frame) > area_x + area_width) {
+        frame->x = area_x + area_width - frame_width(frame);
+    }
+    if (frame_height(frame) <= area_height &&
+        frame->y + frame_height(frame) > area_y + area_height) {
+        frame->y = area_y + area_height - frame_height(frame);
+    }
+    if (frame->x < area_x) {
+        frame->x = area_x;
+    }
+    if (frame->y < area_y) {
+        frame->y = area_y;
+    }
 }
 
 /* The border width the desktop's style asks for, held inside what may be

@@ -173,6 +173,46 @@ static Window focus_target(WmCore *core, Window window) {
     return None;
 }
 
+static int focus_modal_visible(WmCore *core, WmFrame *frame) {
+    if (!frame || frame->minimized ||
+        (frame->workspace != core->current_workspace && !frame->sticky)) {
+        return 0;
+    }
+
+    XWindowAttributes attributes;
+    return XGetWindowAttributes(core->display, frame->client, &attributes) &&
+           attributes.map_state == IsViewable;
+}
+
+static WmFrame *focus_modal_descendant(WmCore *core, WmFrame *parent,
+                                       Window *seen, int *seen_count) {
+    if (!parent || *seen_count >= WM_MAX_FRAMES) {
+        return NULL;
+    }
+    for (int i = 0; i < *seen_count; i++) {
+        if (seen[i] == parent->client) {
+            return NULL;
+        }
+    }
+    seen[(*seen_count)++] = parent->client;
+
+    for (int i = core->frame_count - 1; i >= 0; i--) {
+        WmFrame *child = &core->frames[i];
+        if (child == parent || child->transient_for != parent->client ||
+            !focus_modal_visible(core, child)) {
+            continue;
+        }
+        WmFrame *nested = focus_modal_descendant(core, child, seen, seen_count);
+        if (nested) {
+            return nested;
+        }
+        if (child->modal) {
+            return child;
+        }
+    }
+    return NULL;
+}
+
 static int focus_client(WmCore *core, Window window) {
     XWMHints *hints = XGetWMHints(core->display, window);
     int accepts_input = !hints || !(hints->flags & InputHint) || hints->input;
@@ -180,20 +220,8 @@ static int focus_client(WmCore *core, Window window) {
         XFree(hints);
     }
 
-    Atom *protocols = NULL;
-    int protocol_count = 0;
-    int takes_focus = 0;
-    if (XGetWMProtocols(core->display, window, &protocols, &protocol_count)) {
-        for (int i = 0; i < protocol_count; i++) {
-            if (protocols[i] == core->wm_take_focus) {
-                takes_focus = 1;
-                break;
-            }
-        }
-        if (protocols) {
-            XFree(protocols);
-        }
-    }
+    int takes_focus =
+        wm_client_supports_protocol(core, window, core->wm_take_focus);
 
     if (!accepts_input && !takes_focus) {
         return 0;
@@ -225,35 +253,7 @@ static void focus_set_net_wm_state_focused(WmCore *core, Window window, int on) 
         return;
     }
 
-    Atom actual_type = None;
-    int actual_format = 0;
-    unsigned long nitems = 0;
-    unsigned long bytes_after = 0;
-    unsigned char *data = NULL;
-    Atom states[8];
-    int count = 0;
-
-    if (XGetWindowProperty(core->display, window, core->net_wm_state,
-                           0, 16, False, XA_ATOM, &actual_type, &actual_format,
-                           &nitems, &bytes_after, &data) == Success &&
-        actual_type == XA_ATOM && actual_format == 32 && data) {
-        Atom *atoms = (Atom *)data;
-        for (unsigned long i = 0; i < nitems && count < (int)(sizeof(states)/sizeof(states[0])); i++) {
-            if (atoms[i] == core->net_wm_state_focused) {
-                continue;
-            }
-            states[count++] = atoms[i];
-        }
-    }
-    if (data) {
-        XFree(data);
-    }
-    if (on && count < (int)(sizeof(states)/sizeof(states[0]))) {
-        states[count++] = core->net_wm_state_focused;
-    }
-    XChangeProperty(core->display, window, core->net_wm_state,
-                    XA_ATOM, 32, PropModeReplace,
-                    (unsigned char *)states, count);
+    wm_state_set_atom(core, window, core->net_wm_state_focused, on);
 }
 
 void wm_focus_set(WmCore *core, Window window) {
@@ -267,17 +267,20 @@ void wm_focus_set(WmCore *core, Window window) {
        the root's id there made every reader treat the desktop as a window and
        left core->focused pointing at something no frame could ever match. */
     if (window == core->root) {
-        if (core->focused == None || core->focused == core->root) {
-            return;
-        }
-        Window previous = core->focused;
-        core->focused = None;
-        XSetInputFocus(core->display, core->root, RevertToPointerRoot,
-                       CurrentTime);
-        XDeleteProperty(core->display, core->root, core->net_active_window);
-        focus_set_net_wm_state_focused(core, previous, 0);
-        wm_manage_frame(core, previous);
+        wm_focus_clear(core);
         return;
+    }
+
+    WmFrame *requested = wm_frame_find(core, window);
+    if (requested) {
+        Window seen[WM_MAX_FRAMES];
+        int seen_count = 0;
+        WmFrame *modal =
+            focus_modal_descendant(core, requested, seen, &seen_count);
+        if (modal) {
+            wm_frame_raise(core, modal);
+            window = modal->client;
+        }
     }
 
     XWindowAttributes attributes;
@@ -323,6 +326,11 @@ void wm_focus_set(WmCore *core, Window window) {
         if (arrived && arrived->moved) {
             arrived->moved = 0;
         }
+        if (arrived && arrived->urgent) {
+            arrived->urgent = 0;
+            wm_state_set_atom(core, window,
+                              core->net_wm_state_demands_attention, 0);
+        }
     }
 
     /* The window just focused is now the most recently used one, so it goes to
@@ -348,6 +356,54 @@ void wm_focus_set(WmCore *core, Window window) {
 
 void wm_focus_click(WmCore *core, Window window) {
     wm_focus_set(core, window);
+}
+
+void wm_focus_clear(WmCore *core) {
+    if (!core || core->display == NULL) {
+        return;
+    }
+
+    Window previous = core->focused;
+    if (previous == None || previous == core->root) {
+        core->focused = None;
+        XSetInputFocus(core->display, core->root, RevertToPointerRoot,
+                       CurrentTime);
+        XDeleteProperty(core->display, core->root, core->net_active_window);
+        return;
+    }
+
+    core->focused = None;
+    XSetInputFocus(core->display, core->root, RevertToPointerRoot,
+                   CurrentTime);
+    XDeleteProperty(core->display, core->root, core->net_active_window);
+    focus_set_net_wm_state_focused(core, previous, 0);
+    wm_manage_frame(core, previous);
+}
+
+void wm_focus_activate(WmCore *core, WmFrame *frame) {
+    if (!core || !frame) {
+        return;
+    }
+
+    for (int depth = 0; frame && frame->minimized_by_parent &&
+                         depth < WM_MAX_FRAMES; depth++) {
+        WmFrame *parent = wm_frame_find(core, frame->transient_for);
+        if (!parent || !parent->minimized) {
+            break;
+        }
+        frame = parent;
+    }
+
+    if (frame->workspace != core->current_workspace) {
+        wm_workspace_switch(core, frame->workspace);
+    }
+    if (frame->minimized) {
+        wm_frame_restore(core, frame);
+        XSync(core->display, False);
+    }
+
+    wm_frame_raise(core, frame);
+    wm_focus_set(core, frame->client);
 }
 
 static int focus_init(WmCore *core) {
@@ -376,20 +432,21 @@ void wm_focus_sanitize(WmCore *core) {
 
     /* The focused client is gone, no longer on screen, or lives on another
        workspace (kept mapped off-screen for capture). Move focus to a sane
-       window so keyboard handling does not remain tied to a stale client. */
+       window so keyboard handling does not remain tied to a stale client.
+       Keep core->focused set until wm_focus_previous() has skipped this stale
+       entry; clearing it first makes the history choose the same window again. */
     Window stale = core->focused;
-    core->focused = None;
-
     WmFrame *next = wm_focus_previous(core);
     if (next) {
-        wm_focus_set(core, next->client);
+        /* The previous window may be minimized. Activation restores it before
+           setting focus, whereas wm_focus_set() alone correctly rejects its
+           unmapped client. */
+        wm_frame_activate(core, next);
         return;
     }
 
-    XSetInputFocus(core->display, core->root, RevertToPointerRoot,
-                   CurrentTime);
-    XDeleteProperty(core->display, core->root, core->net_active_window);
-    if (stale != None) {
+    wm_focus_clear(core);
+    if (!wm_frame_find(core, stale)) {
         wm_focus_forget(core, stale);
     }
 }
@@ -412,7 +469,8 @@ static void focus_event(WmCore *core, XEvent *event) {
          * Wine/Proton often run without a pointer grab, so the cursor can leave
          * the window and EnterNotify on root would otherwise steal keyboard focus.
          * Explicit clicks and key actions still change focus. */
-        if (event->xcrossing.mode == NotifyNormal &&
+        if (core->config.focus_follows_mouse &&
+            event->xcrossing.mode == NotifyNormal &&
             event->xcrossing.detail != NotifyInferior &&
             event->xcrossing.detail != NotifyVirtual) {
             Window target = focus_target(core, event->xcrossing.window);
@@ -428,6 +486,13 @@ static void focus_event(WmCore *core, XEvent *event) {
         break;
     }
     case ButtonPress: {
+        WmFrame *shielded = wm_frame_find_by_modal_shield(
+            core, event->xbutton.window);
+        if (shielded) {
+            wm_focus_set(core, shielded->client);
+            break;
+        }
+
         /* A click with a button the script did NOT call "select" is not the
            manager's: "none" leaves it to the program under the pointer, and
            the menu, paste and workspace actions are answered by their own

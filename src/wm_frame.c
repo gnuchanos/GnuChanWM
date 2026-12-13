@@ -77,8 +77,12 @@
  *     Client'in bildirdigi ekran-boyutlu rapor kabı BUYUTMEZ.
  * ============================================================================ */
 #include <stdio.h>
+#include <limits.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+
+#include <X11/Xutil.h>
 #include <unistd.h>
 
 #include "wm_core.h"
@@ -217,17 +221,31 @@ void frame_notify_configure(WmCore *core, WmFrame *frame) {
     XSendEvent(core->display, frame->client, False, StructureNotifyMask, &event);
 }
 
-static void frame_publish_extents(WmCore *core, WmFrame *frame) {
+static void frame_publish_extents_for(WmCore *core, Window client, int border) {
     /* EWMH order is left, right, top, bottom. */
     unsigned long extents[4] = {
-        (unsigned long)frame_border_of(frame),
-        (unsigned long)frame_border_of(frame),
-        (unsigned long)frame_title_of(frame),
-        (unsigned long)frame_border_of(frame),
+        (unsigned long)border,
+        (unsigned long)border,
+        WM_TITLE_HEIGHT,
+        (unsigned long)border,
     };
-    XChangeProperty(core->display, frame->client, core->net_frame_extents,
+    XChangeProperty(core->display, client, core->net_frame_extents,
                     XA_CARDINAL, 32, PropModeReplace,
                     (unsigned char *)extents, 4);
+}
+
+static void frame_publish_extents(WmCore *core, WmFrame *frame) {
+    frame_publish_extents_for(core, frame->client, frame_border_of(frame));
+}
+
+void wm_frame_request_extents(WmCore *core, Window client) {
+    if (!core || !core->display || client == None) {
+        return;
+    }
+
+    WmFrame *frame = wm_frame_find(core, client);
+    int border = frame ? frame_border_of(frame) : style_border_width(core);
+    frame_publish_extents_for(core, client, border);
 }
 
 /* Put everything where the frame's own numbers say it goes. Every change goes
@@ -265,6 +283,14 @@ void frame_apply(WmCore *core, WmFrame *frame) {
                           (unsigned int)frame->client_width,
                           (unsigned int)frame->client_height);
     }
+    if (frame->modal_shield != None) {
+        XMoveResizeWindow(core->display, frame->modal_shield, 0, 0,
+                          (unsigned int)frame_width(frame),
+                          (unsigned int)frame_height(frame));
+        if (frame->modal_shield_active) {
+            XRaiseWindow(core->display, frame->modal_shield);
+        }
+    }
     wm_frame_draw(core, frame);
 }
 
@@ -281,11 +307,21 @@ void wm_frame_apply_border(WmCore *core) {
 
     for (int i = 0; i < core->frame_count; i++) {
         WmFrame *frame = &core->frames[i];
+        int old_x = frame->x;
+        int old_y = frame->y;
+        int old_border = frame->border;
+        int old_client_width = frame->client_width;
+        int old_client_height = frame->client_height;
+        WmSizeHints hints;
+        frame_read_size_hints(core, frame, &hints);
 
         /* A frame that is put away has no pixels to rearrange; it is given
            the new width and drawn when it comes back. */
         if (frame->minimized) {
             frame->border = width;
+            frame_preserve_gravity(frame, hints.win_gravity, old_x, old_y,
+                                   old_border, frame_title_of(frame),
+                                   old_client_width, old_client_height);
             frame_publish_extents(core, frame);
             continue;
         }
@@ -295,6 +331,9 @@ void wm_frame_apply_border(WmCore *core) {
         }
 
         frame->border = width;
+        frame_preserve_gravity(frame, hints.win_gravity, old_x, old_y,
+                               old_border, frame_title_of(frame),
+                               old_client_width, old_client_height);
         frame_publish_extents(core, frame);
         frame_apply(core, frame);
         frame_notify_configure(core, frame);
@@ -336,8 +375,151 @@ void wm_frame_publish_desktop(WmCore *core, WmFrame *frame) {
                     (unsigned char *)&workspace, 1);
 }
 
-void wm_frame_raise(WmCore *core, WmFrame *frame) {
+static int frame_index(WmCore *core, WmFrame *frame) {
+    if (!core || !frame) {
+        return -1;
+    }
+    for (int i = 0; i < core->frame_count; i++) {
+        if (&core->frames[i] == frame) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+WmFrame *wm_frame_find_by_modal_shield(WmCore *core, Window window) {
+    if (!core || window == None) {
+        return NULL;
+    }
+    for (int i = 0; i < core->frame_count; i++) {
+        if (core->frames[i].modal_shield == window &&
+            core->frames[i].modal_shield_active) {
+            return &core->frames[i];
+        }
+    }
+    return NULL;
+}
+
+void wm_frame_sync_modal_shields(WmCore *core) {
+    if (!core) {
+        return;
+    }
+
+    unsigned char blocked[WM_MAX_FRAMES] = { 0 };
+    for (int i = 0; i < core->frame_count; i++) {
+        WmFrame *modal = &core->frames[i];
+        if (!modal->modal || modal->minimized ||
+            (modal->workspace != core->current_workspace && !modal->sticky)) {
+            continue;
+        }
+
+        unsigned char visited[WM_MAX_FRAMES] = { 0 };
+        WmFrame *parent = wm_frame_find(core, modal->transient_for);
+        while (parent) {
+            int index = frame_index(core, parent);
+            if (index < 0 || visited[index]) {
+                break;
+            }
+            visited[index] = 1;
+            blocked[index] = 1;
+            parent = wm_frame_find(core, parent->transient_for);
+        }
+    }
+
+    for (int i = 0; i < core->frame_count; i++) {
+        WmFrame *frame = &core->frames[i];
+        if (blocked[i] && frame->modal_shield == None) {
+            XSetWindowAttributes attributes;
+            memset(&attributes, 0, sizeof(attributes));
+            attributes.override_redirect = True;
+            attributes.event_mask = ButtonPressMask | ButtonReleaseMask |
+                                    ButtonMotionMask;
+            attributes.do_not_propagate_mask = ButtonPressMask |
+                                                ButtonReleaseMask |
+                                                ButtonMotionMask;
+            frame->modal_shield =
+                XCreateWindow(core->display, frame->frame, 0, 0,
+                              (unsigned int)frame_width(frame),
+                              (unsigned int)frame_height(frame), 0, 0,
+                              InputOnly, CopyFromParent,
+                              CWOverrideRedirect | CWEventMask |
+                                  CWDontPropagate,
+                              &attributes);
+            if (frame->modal_shield == None) {
+                fprintf(stderr,
+                        "gnuchanwm: cannot create modal input shield for "
+                        "window 0x%lx\n", (unsigned long)frame->client);
+                continue;
+            }
+        }
+
+        if (frame->modal_shield == None) {
+            continue;
+        }
+        if (blocked[i] && !frame->modal_shield_active) {
+            XMapRaised(core->display, frame->modal_shield);
+            frame->modal_shield_active = 1;
+        } else if (!blocked[i] && frame->modal_shield_active) {
+            XUnmapWindow(core->display, frame->modal_shield);
+            frame->modal_shield_active = 0;
+        }
+    }
+}
+
+static WmFrame *frame_transient_root(WmCore *core, WmFrame *frame) {
+    unsigned char visited[WM_MAX_FRAMES] = { 0 };
+
+    while (frame) {
+        int index = frame_index(core, frame);
+        if (index < 0 || visited[index]) {
+            return frame;
+        }
+        visited[index] = 1;
+
+        WmFrame *parent = wm_frame_find(core, frame->transient_for);
+        int parent_index = frame_index(core, parent);
+        if (!parent || parent == frame || parent_index < 0 ||
+            visited[parent_index]) {
+            return frame;
+        }
+        frame = parent;
+    }
+    return NULL;
+}
+
+static void frame_raise_transient_tree(WmCore *core, WmFrame *frame,
+                                       unsigned char *visited) {
+    int index = frame_index(core, frame);
+    if (index < 0 || visited[index]) {
+        return;
+    }
+    visited[index] = 1;
     XRaiseWindow(core->display, frame->frame);
+
+    for (int i = 0; i < core->frame_count; i++) {
+        WmFrame *child = &core->frames[i];
+        if (child != frame && child->transient_for == frame->client) {
+            frame_raise_transient_tree(core, child, visited);
+        }
+    }
+}
+
+void wm_frame_raise(WmCore *core, WmFrame *frame) {
+    if (!core || !frame) {
+        return;
+    }
+
+    WmFrame *root = frame_transient_root(core, frame);
+    unsigned char family_visited[WM_MAX_FRAMES] = { 0 };
+    frame_raise_transient_tree(core, root, family_visited);
+
+    /* Keep the specifically raised dialog above its siblings while retaining
+       its own nested descendants above it. */
+    if (frame != root) {
+        unsigned char branch_visited[WM_MAX_FRAMES] = { 0 };
+        frame_raise_transient_tree(core, frame, branch_visited);
+    }
+
     /* The bar is left where it is, below the windows. It used to be put back
        on top from here, and that is exactly what trapped a window dragged onto
        the bar: the bar's own raise arrived right after the window's and covered
@@ -346,6 +528,308 @@ void wm_frame_raise(WmCore *core, WmFrame *frame) {
        over it covers it and the bar is seen again the moment the window moves
        off. */
     XFlush(core->display);
+}
+
+static void frame_collect_transient_tree(WmCore *core, WmFrame *frame,
+                                         unsigned char *visited,
+                                         WmFrame **family, int *count) {
+    int index = frame_index(core, frame);
+    if (index < 0 || visited[index] || *count >= WM_MAX_FRAMES) {
+        return;
+    }
+    visited[index] = 1;
+    family[(*count)++] = frame;
+
+    for (int i = 0; i < core->frame_count; i++) {
+        WmFrame *child = &core->frames[i];
+        if (child != frame && child->transient_for == frame->client) {
+            frame_collect_transient_tree(core, child, visited, family, count);
+        }
+    }
+}
+
+static int frame_family_contains(WmFrame **family, int count, Window window) {
+    for (int i = 0; i < count; i++) {
+        if (family[i]->frame == window) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int frame_stack_index(Window *children, unsigned int count,
+                             Window window) {
+    for (unsigned int i = 0; i < count; i++) {
+        if (children[i] == window) {
+            return (int)i;
+        }
+    }
+    return -1;
+}
+
+static int frame_windows_overlap(WmCore *core, Window first, Window second) {
+    XWindowAttributes a;
+    XWindowAttributes b;
+    if (!XGetWindowAttributes(core->display, first, &a) ||
+        !XGetWindowAttributes(core->display, second, &b) ||
+        a.map_state != IsViewable || b.map_state != IsViewable) {
+        return 0;
+    }
+
+    int64_t a_right = (int64_t)a.x + a.width + 2 * a.border_width;
+    int64_t a_bottom = (int64_t)a.y + a.height + 2 * a.border_width;
+    int64_t b_right = (int64_t)b.x + b.width + 2 * b.border_width;
+    int64_t b_bottom = (int64_t)b.y + b.height + 2 * b.border_width;
+    return a.x < b_right && b.x < a_right &&
+           a.y < b_bottom && b.y < a_bottom;
+}
+
+static int frame_conditional_stack_direction(
+    WmCore *core, WmFrame *frame, WmFrame *sibling, int stack_mode,
+    WmFrame **family, int family_count) {
+    Window root_return = None;
+    Window parent_return = None;
+    Window *children = NULL;
+    unsigned int child_count = 0;
+    if (!XQueryTree(core->display, core->root, &root_return, &parent_return,
+                    &children, &child_count)) {
+        return -1;
+    }
+
+    int direction = -1;
+    int frame_position = frame_stack_index(children, child_count,
+                                           frame->frame);
+    if (sibling) {
+        int sibling_position = frame_stack_index(children, child_count,
+                                                 sibling->frame);
+        if (frame_position >= 0 && sibling_position >= 0 &&
+            frame_windows_overlap(core, frame->frame, sibling->frame)) {
+            if (sibling_position > frame_position &&
+                (stack_mode == TopIf || stack_mode == Opposite)) {
+                direction = Above;
+            } else if (sibling_position < frame_position &&
+                       (stack_mode == BottomIf || stack_mode == Opposite)) {
+                direction = Below;
+            }
+        }
+    } else if (frame_position >= 0) {
+        int overlaps_above = 0;
+        int overlaps_below = 0;
+        for (unsigned int i = 0; i < child_count; i++) {
+            Window other = children[i];
+            if (other == frame->frame ||
+                frame_family_contains(family, family_count, other) ||
+                !frame_windows_overlap(core, frame->frame, other)) {
+                continue;
+            }
+            if ((int)i > frame_position) {
+                overlaps_above = 1;
+            } else {
+                overlaps_below = 1;
+            }
+        }
+        if (overlaps_above &&
+            (stack_mode == TopIf || stack_mode == Opposite)) {
+            direction = Above;
+        } else if (overlaps_below &&
+                   (stack_mode == BottomIf || stack_mode == Opposite)) {
+            direction = Below;
+        }
+    }
+
+    if (children) {
+        XFree(children);
+    }
+    return direction;
+}
+
+static void frame_restack_family(WmCore *core, WmFrame **family, int count,
+                                 int direction, Window sibling) {
+    if (sibling != None) {
+        XWindowChanges changes;
+        changes.stack_mode = direction;
+        unsigned int mask = CWStackMode | CWSibling;
+        if (direction == Above) {
+            for (int i = count - 1; i >= 0; i--) {
+                changes.sibling = sibling;
+                XConfigureWindow(core->display, family[i]->frame, mask,
+                                 &changes);
+            }
+        } else {
+            for (int i = 0; i < count; i++) {
+                changes.sibling = sibling;
+                XConfigureWindow(core->display, family[i]->frame, mask,
+                                 &changes);
+            }
+        }
+    } else if (direction == Above) {
+        for (int i = 0; i < count; i++) {
+            XRaiseWindow(core->display, family[i]->frame);
+        }
+    } else {
+        for (int i = count - 1; i >= 0; i--) {
+            XLowerWindow(core->display, family[i]->frame);
+        }
+    }
+}
+
+void wm_frame_configure_stack(WmCore *core, WmFrame *frame,
+                              WmFrame *sibling, int stack_mode) {
+    if (!core || !frame ||
+        stack_mode < Above || stack_mode > Opposite) {
+        return;
+    }
+
+    WmFrame *family_root = frame_transient_root(core, frame);
+    WmFrame *family[WM_MAX_FRAMES];
+    unsigned char visited[WM_MAX_FRAMES] = { 0 };
+    int family_count = 0;
+    frame_collect_transient_tree(core, family_root, visited, family,
+                                 &family_count);
+    if (family_count == 0) {
+        return;
+    }
+
+    WmFrame *sibling_family[WM_MAX_FRAMES];
+    int sibling_count = 0;
+    if (sibling) {
+        WmFrame *sibling_root = frame_transient_root(core, sibling);
+        if (sibling_root == family_root) {
+            return;
+        }
+        memset(visited, 0, sizeof(visited));
+        frame_collect_transient_tree(core, sibling_root, visited,
+                                     sibling_family, &sibling_count);
+        if (sibling_count == 0) {
+            return;
+        }
+    }
+
+    int direction = stack_mode;
+    if (stack_mode == TopIf || stack_mode == BottomIf ||
+        stack_mode == Opposite) {
+        direction = frame_conditional_stack_direction(
+            core, frame, sibling, stack_mode, family, family_count);
+        if (direction < 0) {
+            return;
+        }
+    }
+
+    Window anchor = None;
+    if (sibling) {
+        anchor = direction == Above
+                     ? sibling_family[sibling_count - 1]->frame
+                     : sibling_family[0]->frame;
+    }
+    frame_restack_family(core, family, family_count, direction, anchor);
+    XFlush(core->display);
+}
+
+static void frame_follow_transient_children(WmCore *core, WmFrame *parent,
+                                            unsigned char *visited) {
+    int parent_index = frame_index(core, parent);
+    if (parent_index < 0 || visited[parent_index]) {
+        return;
+    }
+    visited[parent_index] = 1;
+
+    for (int i = 0; i < core->frame_count; i++) {
+        WmFrame *child = &core->frames[i];
+        if (child == parent || child->transient_for != parent->client ||
+            visited[i]) {
+            continue;
+        }
+        int changed = child->workspace != parent->workspace ||
+                      child->sticky != parent->sticky;
+        child->workspace = parent->workspace;
+        child->sticky = parent->sticky;
+        if (changed) {
+            wm_frame_publish_desktop(core, child);
+        }
+        frame_follow_transient_children(core, child, visited);
+    }
+}
+
+void wm_frame_update_hints(WmCore *core, WmFrame *frame) {
+    if (!core || !frame) {
+        return;
+    }
+
+    frame->urgent = 0;
+    frame->window_group = None;
+    frame->client_leader = None;
+
+    XWMHints *hints = XGetWMHints(core->display, frame->client);
+    if (hints) {
+        frame->urgent = (hints->flags & XUrgencyHint) != 0;
+        if (hints->flags & WindowGroupHint) {
+            frame->window_group = hints->window_group;
+        }
+        XFree(hints);
+    }
+
+    Atom leader = wm_atom(core, "WM_CLIENT_LEADER");
+    Atom actual_type = None;
+    int actual_format = 0;
+    unsigned long items = 0;
+    unsigned long after = 0;
+    unsigned char *data = NULL;
+    if (XGetWindowProperty(core->display, frame->client, leader,
+                           0, 1, False, XA_WINDOW, &actual_type,
+                           &actual_format, &items, &after, &data) == Success &&
+        actual_type == XA_WINDOW && actual_format == 32 && items >= 1 &&
+        data) {
+        frame->client_leader = *(Window *)data;
+    }
+    if (data) {
+        XFree(data);
+    }
+
+    if (core->net_wm_state_demands_attention != None) {
+        wm_state_set_atom(core, frame->client,
+                          core->net_wm_state_demands_attention,
+                          frame->urgent);
+    }
+}
+
+void wm_frame_follow_transients(WmCore *core, WmFrame *frame) {
+    if (!core || !frame) {
+        return;
+    }
+    unsigned char visited[WM_MAX_FRAMES] = { 0 };
+    frame_follow_transient_children(core, frame, visited);
+}
+
+void wm_frame_update_transient(WmCore *core, WmFrame *frame) {
+    if (!core || !frame) {
+        return;
+    }
+
+    Window transient_for = None;
+    if (!XGetTransientForHint(core->display, frame->client, &transient_for) ||
+        transient_for == frame->client) {
+        transient_for = None;
+    }
+    frame->transient_for = transient_for;
+
+    WmFrame *parent = wm_frame_find(core, transient_for);
+    if (!parent || parent == frame) {
+        wm_frame_sync_modal_shields(core);
+        return;
+    }
+
+    int changed = frame->workspace != parent->workspace ||
+                  frame->sticky != parent->sticky;
+    frame->workspace = parent->workspace;
+    frame->sticky = parent->sticky;
+    wm_frame_publish_desktop(core, frame);
+    wm_frame_follow_transients(core, frame);
+    if (changed) {
+        wm_workspace_apply(core);
+    }
+    wm_frame_raise(core, parent);
+    wm_frame_raise(core, frame);
+    wm_frame_sync_modal_shields(core);
 }
 
 /* ---------- size hints: the steps a client asks to be resized in ----------
@@ -362,14 +846,10 @@ void wm_frame_raise(WmCore *core, WmFrame *frame) {
    life of the window. Snapping to the hints is what keeps the window a whole
    number of cells.
 
-   The hints are read from the client on every motion rather than cached: a
-   program may change them at any time — a terminal does when its font
-   changes — and one round trip during a drag is nothing beside the resize
-   itself.
-
-   They are here rather than beside their caller because two files need them:
-   the resize drag (wm_frame_interact.c) snaps to them and so does maximise
-   below. */
+   The hints are read whenever a size is applied rather than cached: a program
+   may change them at any time — a terminal does when its font changes — and
+   client ConfigureRequest, pointer resize and maximise all need the latest
+   constraints. */
 void frame_read_size_hints(WmCore *core, WmFrame *frame, WmSizeHints *hints) {
     XSizeHints raw;
     long supplied = 0;
@@ -377,6 +857,7 @@ void frame_read_size_hints(WmCore *core, WmFrame *frame, WmSizeHints *hints) {
     memset(hints, 0, sizeof(*hints));
     hints->width_inc = 1;
     hints->height_inc = 1;
+    hints->win_gravity = NorthWestGravity;
 
     if (!XGetWMNormalHints(core->display, frame->client, &raw, &supplied)) {
         return;
@@ -400,25 +881,259 @@ void frame_read_size_hints(WmCore *core, WmFrame *frame, WmSizeHints *hints) {
         hints->min_width = raw.min_width;
         hints->min_height = raw.min_height;
     }
+    if ((supplied & PMaxSize) && raw.max_width > 0 && raw.max_height > 0) {
+        hints->max_width = raw.max_width;
+        hints->max_height = raw.max_height;
+    }
+    if ((supplied & PAspect) && raw.min_aspect.x > 0 &&
+        raw.min_aspect.y > 0 && raw.max_aspect.x > 0 &&
+        raw.max_aspect.y > 0 &&
+        (int64_t)raw.min_aspect.x * raw.max_aspect.y <=
+            (int64_t)raw.max_aspect.x * raw.min_aspect.y) {
+        hints->min_aspect_x = raw.min_aspect.x;
+        hints->min_aspect_y = raw.min_aspect.y;
+        hints->max_aspect_x = raw.max_aspect.x;
+        hints->max_aspect_y = raw.max_aspect.y;
+    }
+    if ((supplied & PWinGravity) &&
+        raw.win_gravity >= NorthWestGravity &&
+        raw.win_gravity <= StaticGravity) {
+        hints->win_gravity = raw.win_gravity;
+    }
 }
 
-/* The size nearest to `value` that the hints allow. `base` is where the
-   increments are counted from (0 for a program that named none — a multiple of
-   the increment FROM ZERO is then the grid), `increment` is one step, and
-   `minimum` is what the manager will not go below. A value already at or under
-   the base is left alone: it is the smallest size the client describes and
-   snapping it would round it below that. */
-int frame_hint_size(int value, int base, int increment, int minimum) {
-    int steps;
+/* Select one dimension on the base/increment grid. `direction` is -1 to round
+   down, 1 to round up, and 0 to choose the nearest grid point. */
+static int frame_hint_size_direction(int value, int base, int increment,
+                                     int minimum, int maximum, int direction) {
+    if (base < 0) base = 0;
+    if (increment < 1) increment = 1;
+    if (minimum < 1) minimum = 1;
+    if (maximum < 1) maximum = INT_MAX;
+    if (maximum < minimum) minimum = maximum;
 
-    if (increment > 1 && value > base) {
-        steps = (value - base + increment / 2) / increment;
-        value = base + steps * increment;
+    if (value < minimum) value = minimum;
+    if (value > maximum) value = maximum;
+
+    int64_t lower_step = 0;
+    if (base < minimum) {
+        int64_t distance = (int64_t)minimum - base;
+        lower_step = (distance + increment - 1) / increment;
     }
-    if (value < minimum) {
-        value = minimum;
+    if (base > maximum) {
+        return value;
     }
-    return value;
+
+    int64_t upper_step = ((int64_t)maximum - base) / increment;
+    if (lower_step > upper_step) {
+        return value;
+    }
+
+    int64_t distance = (int64_t)value - base;
+    int64_t step = distance > 0 ? distance / increment : 0;
+    int64_t remainder = distance > 0 ? distance % increment : 0;
+    if (direction > 0 && remainder > 0) {
+        step++;
+    } else if (direction == 0 && remainder * 2 >= increment) {
+        step++;
+    }
+    if (step < lower_step) step = lower_step;
+    if (step > upper_step) step = upper_step;
+    return (int)((int64_t)base + step * increment);
+}
+
+static int frame_aspect_is_valid(int width, int height,
+                                 const WmSizeHints *hints) {
+    return (int64_t)width * hints->min_aspect_y >=
+               (int64_t)height * hints->min_aspect_x &&
+           (int64_t)width * hints->max_aspect_y <=
+               (int64_t)height * hints->max_aspect_x;
+}
+
+static int frame_ratio_target(int dimension, int numerator, int denominator,
+                              int round_up) {
+    int64_t product = (int64_t)dimension * numerator;
+    int64_t target = product / denominator;
+    if (round_up && product % denominator != 0) {
+        target++;
+    }
+    return target > INT_MAX ? INT_MAX : (int)target;
+}
+
+static int frame_aspect_candidate(int width, int height,
+                                 const WmSizeHints *hints,
+                                 int min_width, int min_height,
+                                 int max_width, int max_height,
+                                 int adjust_width, int target, int direction,
+                                 int *candidate_width, int *candidate_height) {
+    *candidate_width = width;
+    *candidate_height = height;
+    if (adjust_width) {
+        *candidate_width = frame_hint_size_direction(
+            target, hints->base_width, hints->width_inc, min_width,
+            max_width, direction);
+    } else {
+        *candidate_height = frame_hint_size_direction(
+            target, hints->base_height, hints->height_inc, min_height,
+            max_height, direction);
+    }
+    if (frame_aspect_is_valid(*candidate_width, *candidate_height, hints)) {
+        return 1;
+    }
+
+    int below_minimum =
+        (int64_t)*candidate_width * hints->min_aspect_y <
+        (int64_t)*candidate_height * hints->min_aspect_x;
+    int above_maximum =
+        (int64_t)*candidate_width * hints->max_aspect_y >
+        (int64_t)*candidate_height * hints->max_aspect_x;
+    if (below_minimum) {
+        if (adjust_width) {
+            int target_height = frame_ratio_target(
+                *candidate_width, hints->min_aspect_y,
+                hints->min_aspect_x, 0);
+            *candidate_height = frame_hint_size_direction(
+                target_height, hints->base_height, hints->height_inc,
+                min_height, max_height, -1);
+        } else {
+            int target_width = frame_ratio_target(
+                *candidate_height, hints->min_aspect_x,
+                hints->min_aspect_y, 1);
+            *candidate_width = frame_hint_size_direction(
+                target_width, hints->base_width, hints->width_inc,
+                min_width, max_width, 1);
+        }
+    } else if (above_maximum) {
+        if (adjust_width) {
+            int target_height = frame_ratio_target(
+                *candidate_width, hints->max_aspect_y,
+                hints->max_aspect_x, 1);
+            *candidate_height = frame_hint_size_direction(
+                target_height, hints->base_height, hints->height_inc,
+                min_height, max_height, 1);
+        } else {
+            int target_width = frame_ratio_target(
+                *candidate_height, hints->max_aspect_x,
+                hints->max_aspect_y, 0);
+            *candidate_width = frame_hint_size_direction(
+                target_width, hints->base_width, hints->width_inc,
+                min_width, max_width, -1);
+        }
+    }
+    return frame_aspect_is_valid(*candidate_width, *candidate_height, hints);
+}
+
+static long double frame_aspect_change(int width, int height,
+                                       int candidate_width,
+                                       int candidate_height) {
+    int64_t width_delta = (int64_t)candidate_width - width;
+    int64_t height_delta = (int64_t)candidate_height - height;
+    if (width_delta < 0) width_delta = -width_delta;
+    if (height_delta < 0) height_delta = -height_delta;
+    return (long double)width_delta / width +
+           (long double)height_delta / height;
+}
+
+/* Apply size bounds and increments to both dimensions, then make the smallest
+   one-axis adjustment that satisfies a valid aspect interval. If the aspect
+   interval cannot fit the size bounds and increments, retain the bounded,
+   increment-aligned size rather than violating those hard limits. */
+void frame_hint_geometry(int *width, int *height, const WmSizeHints *hints,
+                         int min_width, int min_height, int max_width,
+                         int max_height, int snap_down) {
+    if (!width || !height || !hints) {
+        return;
+    }
+
+    int lower_width = hints->min_width;
+    int lower_height = hints->min_height;
+    if (min_width > lower_width) lower_width = min_width;
+    if (min_height > lower_height) lower_height = min_height;
+
+    int upper_width = hints->max_width;
+    int upper_height = hints->max_height;
+    if (max_width > 0 && (upper_width == 0 || max_width < upper_width)) {
+        upper_width = max_width;
+    }
+    if (max_height > 0 && (upper_height == 0 || max_height < upper_height)) {
+        upper_height = max_height;
+    }
+
+    int direction = snap_down ? -1 : 0;
+    *width = frame_hint_size_direction(
+        *width, hints->base_width, hints->width_inc, lower_width,
+        upper_width, direction);
+    *height = frame_hint_size_direction(
+        *height, hints->base_height, hints->height_inc, lower_height,
+        upper_height, direction);
+
+    if (hints->min_aspect_x <= 0 || hints->min_aspect_y <= 0 ||
+        hints->max_aspect_x <= 0 || hints->max_aspect_y <= 0 ||
+        frame_aspect_is_valid(*width, *height, hints)) {
+        return;
+    }
+
+    int width_candidate = *width;
+    int height_candidate = *height;
+    int other_width = *width;
+    int other_height = *height;
+    int first_valid = 0;
+    int second_valid = 0;
+    int below_minimum =
+        (int64_t)*width * hints->min_aspect_y <
+        (int64_t)*height * hints->min_aspect_x;
+
+    if (below_minimum) {
+        int64_t numerator = (int64_t)*height * hints->min_aspect_x;
+        int64_t target_width =
+            numerator / hints->min_aspect_y +
+            (numerator % hints->min_aspect_y != 0);
+        if (target_width > INT_MAX) target_width = INT_MAX;
+        first_valid = frame_aspect_candidate(
+            *width, *height, hints, lower_width, lower_height, upper_width,
+            upper_height, 1, (int)target_width, 1, &width_candidate,
+            &height_candidate);
+
+        int64_t target_height =
+            ((int64_t)*width * hints->min_aspect_y) / hints->min_aspect_x;
+        if (target_height > INT_MAX) target_height = INT_MAX;
+        second_valid = frame_aspect_candidate(
+            *width, *height, hints, lower_width, lower_height, upper_width,
+            upper_height, 0, (int)target_height, -1, &other_width,
+            &other_height);
+    } else {
+        int64_t target_width =
+            ((int64_t)*height * hints->max_aspect_x) /
+            hints->max_aspect_y;
+        if (target_width > INT_MAX) target_width = INT_MAX;
+        first_valid = frame_aspect_candidate(
+            *width, *height, hints, lower_width, lower_height, upper_width,
+            upper_height, 1, (int)target_width, -1, &width_candidate,
+            &height_candidate);
+
+        int64_t numerator = (int64_t)*width * hints->max_aspect_y;
+        int64_t target_height =
+            numerator / hints->max_aspect_x +
+            (numerator % hints->max_aspect_x != 0);
+        if (target_height > INT_MAX) target_height = INT_MAX;
+        second_valid = frame_aspect_candidate(
+            *width, *height, hints, lower_width, lower_height, upper_width,
+            upper_height, 0, (int)target_height, 1, &other_width,
+            &other_height);
+    }
+
+    if (first_valid &&
+        (!second_valid ||
+         frame_aspect_change(*width, *height, width_candidate,
+                             height_candidate) <=
+             frame_aspect_change(*width, *height, other_width,
+                                 other_height))) {
+        *width = width_candidate;
+        *height = height_candidate;
+    } else if (second_valid) {
+        *width = other_width;
+        *height = other_height;
+    }
 }
 
 /* The part of the desktop a frame may occupy.
@@ -483,32 +1198,14 @@ void frame_clamp_to_workarea(WmCore *core, WmFrame *frame) {
 
     frame_workarea(core, frame, &area_x, &area_y, &area_width, &area_height);
 
-    /* Pull the frame back so its right and bottom edges stay inside the area —
-       but only when the frame is small enough to fit. A window larger than the
-       screen has no position at which both edges are inside, and taking the
-       overflow off its left would move it further off than it already was. */
-    if (frame_width(frame) <= area_width &&
-        frame->x + frame_width(frame) > area_x + area_width) {
-        frame->x = area_x + area_width - frame_width(frame);
-    }
-    if (frame_height(frame) <= area_height &&
-        frame->y + frame_height(frame) > area_y + area_height) {
-        frame->y = area_y + area_height - frame_height(frame);
-    }
-    if (frame->x < area_x) {
-        frame->x = area_x;
-    }
-    if (frame->y < area_y) {
-        frame->y = area_y;
-    }
+    frame_clamp_position_to_area(frame, area_x, area_y,
+                                 area_width, area_height);
 }
 
 /* The largest a client on this desktop may be, and the clamp that holds a
    frame to it. Both are defined with the workarea helpers further down and
    declared here, because the size paths above them are where they are needed
    first. */
-static void frame_size_limits(WmCore *core, const WmFrame *frame,
-                              int *max_width, int *max_height);
 void frame_clamp_size_to_screen(WmCore *core, WmFrame *frame);
 void frame_clamp_size_to_workarea(WmCore *core, WmFrame *frame);
 
@@ -523,12 +1220,22 @@ void wm_frame_resize(WmCore *core, WmFrame *frame, int width, int height) {
         return;
     }
 
-    if (width > 1) {
-        frame->client_width = width;
-    }
-    if (height > 1) {
-        frame->client_height = height;
-    }
+    WmSizeHints hints;
+    frame_read_size_hints(core, frame, &hints);
+    int old_x = frame->x;
+    int old_y = frame->y;
+    int old_border = frame->border;
+    int old_client_width = frame->client_width;
+    int old_client_height = frame->client_height;
+    int max_width = 0;
+    int max_height = 0;
+    frame_size_limits(core, frame, &max_width, &max_height);
+    width = width > 1 ? width : frame->client_width;
+    height = height > 1 ? height : frame->client_height;
+    frame_hint_geometry(&width, &height, &hints, 0, 0, max_width,
+                        max_height, 0);
+    frame->client_width = width;
+    frame->client_height = height;
 
     /* The size IS held to the desktop, and this is the one thing a window
        manager can do about a window larger than the screen. X keeps no pixels
@@ -539,6 +1246,9 @@ void wm_frame_resize(WmCore *core, WmFrame *frame, int width, int height) {
        the whole of itself is shown with the scaling key, which is what
        wm_frame_toggle_scaling() is for and which this clamp does not touch. */
     frame_clamp_size_to_screen(core, frame);
+    frame_preserve_gravity(frame, hints.win_gravity, old_x, old_y,
+                           old_border, frame_title_of(frame),
+                           old_client_width, old_client_height);
     frame_clamp_to_workarea(core, frame);
     frame_apply(core, frame);
     frame_notify_configure(core, frame);
@@ -788,8 +1498,8 @@ static void frame_screen_size(WmCore *core, const WmFrame *frame,
  * A MAXIMISED window is a different thing and is not routed through here — see
  * wm_frame_maximize(), which asks for the workarea deliberately, because a
  * maximised window is meant to stop at the bar. */
-static void frame_size_limits(WmCore *core, const WmFrame *frame,
-                              int *max_width, int *max_height) {
+void frame_size_limits(WmCore *core, const WmFrame *frame,
+                       int *max_width, int *max_height) {
     int screen_width = core->width > 1 ? core->width
                                        : DisplayWidth(core->display,
                                                       core->screen);
@@ -890,7 +1600,7 @@ void wm_frame_maximize(WmCore *core, WmFrame *frame) {
     if (frame->client_width < 1) frame->client_width = 1;
     if (frame->client_height < 1) frame->client_height = 1;
 
-    /* The size is snapped DOWN to the client's own resize steps.
+    /* The size is snapped DOWN to the client's size constraints.
      *
      * A maximised window almost never lands on a whole number of the client's
      * cells: the workarea is some arbitrary number of pixels and a terminal's
@@ -903,21 +1613,11 @@ void wm_frame_maximize(WmCore *core, WmFrame *frame) {
      * belongs: on the desktop, not inside the window.
      *
      * A client that named no increments has a step of one pixel and passes
-     * through unchanged, so every other window maximises exactly as before. */
+     * through unchanged, unless its maximum size is smaller than the area. */
     WmSizeHints hints;
     frame_read_size_hints(core, frame, &hints);
-    if (hints.width_inc > 1) {
-        int steps = (frame->client_width - hints.base_width) / hints.width_inc;
-        if (steps < 0) steps = 0;
-        frame->client_width = hints.base_width + steps * hints.width_inc;
-    }
-    if (hints.height_inc > 1) {
-        int steps = (frame->client_height - hints.base_height) / hints.height_inc;
-        if (steps < 0) steps = 0;
-        frame->client_height = hints.base_height + steps * hints.height_inc;
-    }
-    if (frame->client_width < 1) frame->client_width = 1;
-    if (frame->client_height < 1) frame->client_height = 1;
+    frame_hint_geometry(&frame->client_width, &frame->client_height, &hints,
+                        1, 1, frame->client_width, frame->client_height, 1);
 
     frame_apply(core, frame);
     frame_notify_configure(core, frame);
@@ -956,12 +1656,48 @@ static WmFrame *frame_next_visible(WmCore *core, Window client) {
     return NULL;
 }
 
-void wm_frame_minimize(WmCore *core, WmFrame *frame) {
+static void frame_set_wm_state(WmCore *core, WmFrame *frame, long state) {
+    if (!core || !frame || frame->client == None || core->wm_state == None) {
+        return;
+    }
+
+    long value[2] = { state, None };
+    XChangeProperty(core->display, frame->client, core->wm_state,
+                    core->wm_state, 32, PropModeReplace,
+                    (unsigned char *)value, 2);
+}
+
+static int frame_lifecycle_seen(Window *seen, int seen_count, Window client) {
+    for (int i = 0; i < seen_count; i++) {
+        if (seen[i] == client) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void frame_minimize_tree(WmCore *core, WmFrame *frame, Window *seen,
+                                int *seen_count, int by_parent) {
+    if (!frame || *seen_count >= WM_MAX_FRAMES ||
+        frame_lifecycle_seen(seen, *seen_count, frame->client)) {
+        return;
+    }
+
+    seen[(*seen_count)++] = frame->client;
+    for (int i = 0; i < core->frame_count; i++) {
+        WmFrame *child = &core->frames[i];
+        if (child != frame && child->transient_for == frame->client) {
+            frame_minimize_tree(core, child, seen, seen_count, 1);
+        }
+    }
+
     if (frame->minimized) {
         return;
     }
+    frame->minimized_by_parent = by_parent;
     frame->minimized = 1;
     frame->ws_hidden = 0;
+    frame_set_wm_state(core, frame, IconicState);
     XUnmapWindow(core->display, frame->frame);
 
     /* The keyboard cannot stay on a window that is not on the screen, so it
@@ -972,16 +1708,27 @@ void wm_frame_minimize(WmCore *core, WmFrame *frame) {
         if (next) {
             wm_frame_activate(core, next);
         } else {
-            XSetInputFocus(core->display, core->root, RevertToPointerRoot,
-                           CurrentTime);
+            wm_focus_clear(core);
         }
     }
     XFlush(core->display);
 }
 
-void wm_frame_restore(WmCore *core, WmFrame *frame) {
-    if (!frame->minimized) {
+void wm_frame_minimize(WmCore *core, WmFrame *frame) {
+    if (!core || !frame) {
         return;
+    }
+
+    Window seen[WM_MAX_FRAMES];
+    int seen_count = 0;
+    frame_minimize_tree(core, frame, seen, &seen_count, 0);
+    wm_frame_sync_modal_shields(core);
+}
+
+static int frame_restore_one(WmCore *core, WmFrame *frame) {
+    if (!frame->minimized) {
+        frame->minimized_by_parent = 0;
+        return 1;
     }
     /* A frame on another desk is not the one on screen. Clearing `minimized`
        here used to leave the flag off while the window stayed unmapped, so the
@@ -991,43 +1738,64 @@ void wm_frame_restore(WmCore *core, WmFrame *frame) {
        again, so the flag is cleared on the one path that can actually show
        it. */
     if (frame->workspace != core->current_workspace) {
-        return;
+        return 0;
     }
     frame->minimized = 0;
+    frame->minimized_by_parent = 0;
     frame->ws_hidden = 0;
+    if (frame->modal_shield != None) {
+        XMoveResizeWindow(core->display, frame->modal_shield, 0, 0,
+                          (unsigned int)frame_width(frame),
+                          (unsigned int)frame_height(frame));
+    }
     XMoveWindow(core->display, frame->frame, frame->x, frame->y);
     XMapRaised(core->display, frame->frame);
+    frame_set_wm_state(core, frame, NormalState);
 
     /* A window that was put away comes back whole. The frame and the client
        inside it are both mapped by the server with one call, but the bar's
        picture is the manager's, so it is drawn again. */
     wm_frame_draw(core, frame);
+    return 1;
+}
+
+static void frame_restore_transients(WmCore *core, WmFrame *parent,
+                                     Window *seen, int *seen_count) {
+    if (!parent || parent->minimized || *seen_count >= WM_MAX_FRAMES ||
+        frame_lifecycle_seen(seen, *seen_count, parent->client)) {
+        return;
+    }
+    seen[(*seen_count)++] = parent->client;
+
+    for (int i = 0; i < core->frame_count; i++) {
+        WmFrame *child = &core->frames[i];
+        if (child == parent || child->transient_for != parent->client) {
+            continue;
+        }
+        if (child->minimized_by_parent &&
+            !frame_restore_one(core, child)) {
+            continue;
+        }
+        if (!child->minimized) {
+            frame_restore_transients(core, child, seen, seen_count);
+        }
+    }
+}
+
+void wm_frame_restore(WmCore *core, WmFrame *frame) {
+    if (!core || !frame || !frame_restore_one(core, frame)) {
+        return;
+    }
+
+    Window seen[WM_MAX_FRAMES];
+    int seen_count = 0;
+    frame_restore_transients(core, frame, seen, &seen_count);
+    wm_frame_sync_modal_shields(core);
     XFlush(core->display);
 }
 
 void wm_frame_activate(WmCore *core, WmFrame *frame) {
-    /* Activating a window on another desk means going there: the window
-       cannot be raised or focused while its frame is unmapped. The switch
-       maps every ordinary window on that desk and leaves a minimized one
-       alone, so the restore below is still the call that brings this one
-       back. */
-    if (frame->workspace != core->current_workspace) {
-        wm_workspace_switch(core, frame->workspace);
-    }
-    if (frame->minimized) {
-        wm_frame_restore(core, frame);
-
-        /* The map has to have reached the server before the keyboard can be
-           given to the window. Every focus decision is made through
-           XGetWindowAttributes, and that reports a window as not viewable
-           until the server has processed the map request — so without this
-           wait a restored window comes back without the focus, which is what
-           made the switcher look like it did nothing to a window that had
-           been minimised. */
-        XSync(core->display, False);
-    }
-    wm_frame_raise(core, frame);
-    wm_focus_set(core, frame->client);
+    wm_focus_activate(core, frame);
 }
 
 /* The scaling toggle and the fullscreen state live in wm_frame_fullscreen.c:
@@ -1124,10 +1892,31 @@ WmFrame *wm_frame_create(WmCore *core, Window client) {
     frame->client_height = attributes.height > 1 ? attributes.height : 24;
     frame->border = style_border_width(core);
 
-    /* New windows open on the monitor the pointer is on, centred in that
-       monitor's usable area. On a single-monitor desktop this is the same
-       centre the old code used; on two monitors it stops every program opening
-       on the first one regardless of where the user is working. */
+    XSizeHints normal_hints;
+    long supplied_hints = 0;
+    long position_flags = 0;
+    int requested_x = 0;
+    int requested_y = 0;
+    memset(&normal_hints, 0, sizeof(normal_hints));
+    if (XGetWMNormalHints(core->display, client, &normal_hints,
+                          &supplied_hints)) {
+        position_flags = supplied_hints & (USPosition | PPosition);
+        requested_x = normal_hints.x;
+        requested_y = normal_hints.y;
+    }
+
+    Window transient_client = None;
+    WmFrame *transient_parent = NULL;
+    if (!(position_flags & (USPosition | PPosition)) &&
+        XGetTransientForHint(core->display, client, &transient_client) &&
+        transient_client != client) {
+        transient_parent = wm_frame_find(core, transient_client);
+    }
+
+    /* Unhinted ordinary windows open on the pointer's monitor. A transient
+       without an explicit position is centred over its managed parent.
+       USPosition/PPosition wins over both policies and describes the client's
+       root position, which is translated into the frame's outer position. */
     int pointer_x = 0;
     int pointer_y = 0;
     {
@@ -1156,8 +1945,8 @@ WmFrame *wm_frame_create(WmCore *core, Window client) {
                               &monitor_y, &monitor_width, &monitor_height);
     int centered_x = monitor_x + (monitor_width - frame_width(frame)) / 2;
     int centered_y = monitor_y + (monitor_height - frame_height(frame)) / 2;
-    frame->x = centered_x;
-    frame->y = centered_y;
+    frame_initial_position(frame, position_flags, requested_x, requested_y,
+                           transient_parent, centered_x, centered_y);
 
     /* The size the client asked for: the size its content is drawn at, and the
        size scaling puts the window back to — see wm_frame_toggle_scaling().
@@ -1181,7 +1970,16 @@ WmFrame *wm_frame_create(WmCore *core, Window client) {
     int area_y = 0;
     int area_width = 0;
     int area_height = 0;
-    frame_workarea_at(core, pointer_x, pointer_y,
+    int placement_x = frame->x + frame_width(frame) / 2;
+    int placement_y = frame->y + frame_height(frame) / 2;
+    if (!(position_flags & (USPosition | PPosition)) && !transient_parent) {
+        placement_x = pointer_x;
+        placement_y = pointer_y;
+    } else if (!(position_flags & (USPosition | PPosition))) {
+        placement_x = transient_parent->x + frame_width(transient_parent) / 2;
+        placement_y = transient_parent->y + frame_height(transient_parent) / 2;
+    }
+    frame_workarea_at(core, placement_x, placement_y,
                       &area_x, &area_y, &area_width, &area_height);
 
     if (frame->x < area_x) {
@@ -1190,13 +1988,6 @@ WmFrame *wm_frame_create(WmCore *core, Window client) {
     if (frame->y < area_y) {
         frame->y = area_y;
     }
-    if (frame->x < 0) {
-        frame->x = 0;
-    }
-    if (frame->y < 0) {
-        frame->y = 0;
-    }
-
     /* PENCERE EKRANA SIGDIRILIR.
 
        ESKI DAVRANIS VE NEDEN YANLISTI: pencere, program ne istediyse O
@@ -1446,20 +2237,19 @@ WmFrame *wm_frame_create(WmCore *core, Window client) {
        back on the root instead of leaving it inside a window nobody owns. */
     XAddToSaveSet(core->display, client);
 
-    /* Reparenting a mapped window makes the server unmap it first, and that
-       unmap comes back to us as an UnmapNotify. Counting it here is what tells
-       it apart from the user's program hiding itself. */
+    /* A mapped client's reparent produces an UnmapNotify for both the old
+       parent's SubstructureNotify selection and the client's StructureNotify
+       selection. Track those notifications on this frame so interleaved
+       unmaps from other clients cannot consume the wrong count. */
     if (attributes.map_state == IsViewable) {
-        core->ignore_unmaps++;
+        frame->ignore_unmaps = 2;
     }
 
     /* WM_STATE says "this window is managed", and it is the test a task list,
        a pager or any other watcher uses to tell a client from the chrome.
        The protocol requires it of a reparenting manager, and without it
        _NET_CLIENT_LIST stays empty however many windows are open. */
-    long wm_state[2] = { 1 /* NormalState */, None };
-    XChangeProperty(core->display, client, core->wm_state, core->wm_state,
-                    32, PropModeReplace, (unsigned char *)wm_state, 2);
+    frame_set_wm_state(core, frame, NormalState);
 
     XSetWindowBorderWidth(core->display, client, 0);
     XReparentWindow(core->display, client, frame->frame,
@@ -1469,9 +2259,18 @@ WmFrame *wm_frame_create(WmCore *core, Window client) {
 
     core->frame_count++;
 
+    wm_frame_update_transient(core, frame);
+    for (int i = 0; i < core->frame_count; i++) {
+        WmFrame *child = &core->frames[i];
+        if (child != frame && child->transient_for == client) {
+            wm_frame_update_transient(core, child);
+        }
+    }
+
     frame_publish_extents(core, frame);
     frame_notify_configure(core, frame);
     frame_read_name(core, frame);
+    wm_frame_update_hints(core, frame);
     wm_frame_read_icon(core, frame);
     wm_frame_draw(core, frame);
     return frame;
@@ -1493,6 +2292,7 @@ void wm_frame_destroy(WmCore *core, WmFrame *frame, int client_gone) {
        away with the client and is freed here by the code that made it. */
     wm_frame_free_icon(core, frame);
     if (!client_gone) {
+        frame_set_wm_state(core, frame, WithdrawnState);
         /* Put the client back where the desktop found it, so a program that
            outlives this window manager is not left fatherless. */
         XRemoveFromSaveSet(core->display, frame->client);
@@ -1514,6 +2314,7 @@ void wm_frame_destroy(WmCore *core, WmFrame *frame, int client_gone) {
         XUngrabButton(core->display, Button3, AnyModifier, frame->client);
 
         XDeleteProperty(core->display, frame->client, core->net_frame_extents);
+        XDeleteProperty(core->display, frame->client, core->net_wm_desktop);
         XReparentWindow(core->display, frame->client, core->root,
                         frame->x + frame_border_of(frame),
                         frame->y + frame_title_of(frame));
@@ -1546,6 +2347,17 @@ void wm_frame_destroy(WmCore *core, WmFrame *frame, int client_gone) {
         core->focused = 0;
     }
 
+    for (int i = 0; i < core->frame_count; i++) {
+        if (&core->frames[i] != frame &&
+            core->frames[i].transient_for == frame->client) {
+            if (core->frames[i].minimized_by_parent) {
+                wm_frame_restore(core, &core->frames[i]);
+                core->frames[i].minimized_by_parent = 0;
+            }
+            core->frames[i].transient_for = None;
+        }
+    }
+
     /* A window that is gone must leave the focus order too, or the switcher
        would try to activate a window the server no longer has. */
     wm_focus_forget(core, frame->client);
@@ -1564,9 +2376,21 @@ void wm_frame_destroy(WmCore *core, WmFrame *frame, int client_gone) {
     core->frames[index] = core->frames[core->frame_count - 1];
     core->frame_count--;
 
+    wm_frame_sync_modal_shields(core);
+
     if (was_focused) {
         if (refocus != None) {
-            wm_focus_set(core, refocus);
+            WmFrame *next = wm_frame_find(core, refocus);
+            if (next) {
+                /* The most recently used window may be minimized. Activate it
+                   so it is mapped before wm_focus_set() checks visibility. */
+                wm_frame_activate(core, next);
+            } else {
+                XSetInputFocus(core->display, core->root, RevertToPointerRoot,
+                               CurrentTime);
+                XDeleteProperty(core->display, core->root,
+                                core->net_active_window);
+            }
         } else {
             XSetInputFocus(core->display, core->root, RevertToPointerRoot,
                            CurrentTime);
@@ -1577,23 +2401,16 @@ void wm_frame_destroy(WmCore *core, WmFrame *frame, int client_gone) {
 }
 
 void wm_frame_close(WmCore *core, WmFrame *frame) {
-    Atom *protocols = NULL;
-    int count = 0;
-    int polite = 0;
+    wm_frame_close_at(core, frame, CurrentTime);
+}
 
-    if (XGetWMProtocols(core->display, frame->client, &protocols, &count)) {
-        for (int i = 0; i < count; i++) {
-            if (protocols[i] == core->wm_delete_window) {
-                polite = 1;
-                break;
-            }
-        }
-        if (protocols) {
-            XFree(protocols);
-        }
+void wm_frame_close_at(WmCore *core, WmFrame *frame, Time timestamp) {
+    if (!core || !frame) {
+        return;
     }
 
-    if (polite) {
+    if (wm_client_supports_protocol(core, frame->client,
+                                    core->wm_delete_window)) {
         /* Ask, so the program can save its work and its own prompt appears. */
         XEvent event;
         memset(&event, 0, sizeof(event));
@@ -1602,7 +2419,7 @@ void wm_frame_close(WmCore *core, WmFrame *frame) {
         event.xclient.message_type = core->wm_protocols;
         event.xclient.format = 32;
         event.xclient.data.l[0] = (long)core->wm_delete_window;
-        event.xclient.data.l[1] = CurrentTime;
+        event.xclient.data.l[1] = (long)timestamp;
         XSendEvent(core->display, frame->client, False, NoEventMask, &event);
     } else {
         /* A program that cannot be asked has no other way to be stopped. */

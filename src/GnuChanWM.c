@@ -28,7 +28,7 @@
 #include "wm_spawn.h"
 #include "gnuchan_lang.h"
 
-#define GNUCHANWM_VERSION "0.1.0"
+#define GNUCHANWM_VERSION "1.1"
 
 /* Where the WM writes what it has to say.
  *

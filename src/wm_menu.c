@@ -119,6 +119,22 @@ static void menu_draw(WmCore *core);
 static void menu_close(WmCore *core);
 static int menu_load_apps(void);
 
+static void menu_draw_bevel(Display *display, Drawable drawable, GC gc,
+                            int x, int y, int width, int height, int pressed,
+                            const WmStyle *style) {
+    if (width < 2 || height < 2) return;
+    unsigned long upper = pressed ? style->panel_edge : style->text;
+    unsigned long lower = pressed ? style->text : style->panel_edge;
+    XSetForeground(display, gc, upper);
+    XDrawLine(display, drawable, gc, x, y, x + width - 1, y);
+    XDrawLine(display, drawable, gc, x, y, x, y + height - 1);
+    XSetForeground(display, gc, lower);
+    XDrawLine(display, drawable, gc, x, y + height - 1,
+              x + width - 1, y + height - 1);
+    XDrawLine(display, drawable, gc, x + width - 1, y,
+              x + width - 1, y + height - 1);
+}
+
 /* --- running a program and judging it -------------------------------------- */
 
 /* Run a program and wait for it, returning 0 only when it both ran and
@@ -953,6 +969,9 @@ static void menu_draw(WmCore *core) {
                                tab_box[i].x, tab_box[i].y,
                                (unsigned int)tab_box[i].width,
                                (unsigned int)tab_box[i].height);
+                menu_draw_bevel(display, d, gc, tab_box[i].x, tab_box[i].y,
+                                tab_box[i].width, tab_box[i].height, active,
+                                &core->style);
             }
             int baseline = tab_box[i].y
                          + (tab_box[i].height + ascent - descent) / 2;
@@ -980,6 +999,9 @@ static void menu_draw(WmCore *core) {
                                entry_box[i].x, entry_box[i].y,
                                (unsigned int)entry_box[i].width,
                                (unsigned int)entry_box[i].height);
+                menu_draw_bevel(display, d, gc, entry_box[i].x,
+                                entry_box[i].y, entry_box[i].width,
+                                entry_box[i].height, 1, &core->style);
             }
             int baseline = entry_box[i].y
                          + (entry_box[i].height + ascent - descent) / 2;
@@ -1012,11 +1034,13 @@ static void menu_draw(WmCore *core) {
                       menu_status, core->style.text_muted);
     }
 
-    /* The edge, last so it sits over the fills. */
+    /* The menu edge and its raised outer rim sit over the fills. */
     XSetForeground(display, gc, core->style.accent);
     XDrawRectangle(display, d, gc, 0, 0,
                    (unsigned int)(menu_width - 1),
                    (unsigned int)(menu_height - 1));
+    menu_draw_bevel(display, d, gc, 1, 1, menu_width - 2, menu_height - 2,
+                    0, &core->style);
 
     if (menu_pixmap != None) {
         XCopyArea(display, menu_pixmap, menu_window, gc, 0, 0,
@@ -1953,8 +1977,10 @@ static void editor_open(WmCore *core) {
     /* Adoption frames and maps the window. Focus it explicitly as well: the
        editor is our own window, so no client is going to ask to be focused and
        a dialog that opens without the keyboard feels dead. */
-    XSetInputFocus(dpy, editor_window, RevertToParent, CurrentTime);
-    XRaiseWindow(dpy, editor_window);
+    WmFrame *editor_frame = wm_frame_find(core, editor_window);
+    if (editor_frame) {
+        wm_focus_activate(core, editor_frame);
+    }
     if(editor_sel_bar>=core->config.bar_count) editor_sel_bar=0;
     editor_sel_widget=0; ed_active_field=-1; ed_widget_scroll=0; ed_bar_settings=0; ed_bar_insets=0;
     editor_draw(core);
@@ -2193,14 +2219,29 @@ static int editor_save(WmCore *core) {
             mkdir(dir,0700);
         }
         char tmppath[1100];
-        snprintf(tmppath,sizeof(tmppath),"%s.tmp",path);
-        f=fopen(tmppath,"w");
-        if(f){
-            size_t written=fwrite(out.data,1,out.len,f);
-            int closed=fclose(f);
-            if(written==out.len && closed==0 && rename(tmppath,path)==0) ok=1;
-            else { ok=0; unlink(tmppath); }
-        } else ok=0;
+        int temp_length = snprintf(tmppath, sizeof(tmppath),
+                                   "%s.tmp.XXXXXX", path);
+        int temp_fd = temp_length >= 0 &&
+                      (size_t)temp_length < sizeof(tmppath)
+                          ? mkstemp(tmppath) : -1;
+        f = temp_fd >= 0 ? fdopen(temp_fd, "w") : NULL;
+        if (f) {
+            size_t written = fwrite(out.data, 1, out.len, f);
+            int closed = fclose(f);
+            if (written == out.len && closed == 0 &&
+                rename(tmppath, path) == 0) {
+                ok = 1;
+            } else {
+                ok = 0;
+                unlink(tmppath);
+            }
+        } else {
+            if (temp_fd >= 0) {
+                close(temp_fd);
+                unlink(tmppath);
+            }
+            ok = 0;
+        }
     }
     edbuf_free(&out); free(buf);
     return ok;

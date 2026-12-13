@@ -239,14 +239,25 @@ void wm_spawn_reap(void) {
    back to back in `storage`; `argv` points into them and is NULL-terminated. */
 typedef struct CommandLine {
     char *storage;
+    size_t storage_len;
     char **argv;
     int argc;
 } CommandLine;
 
 static void command_line_release(CommandLine *line) {
+    if (line->argv && line->storage) {
+        uintptr_t start = (uintptr_t)(void *)line->storage;
+        uintptr_t end = start + line->storage_len;
+        for (int i = 0; i < line->argc; i++) {
+            uintptr_t argument = (uintptr_t)(void *)line->argv[i];
+            if (argument < start || argument >= end)
+                free(line->argv[i]);
+        }
+    }
     free(line->storage);
     free(line->argv);
     line->storage = NULL;
+    line->storage_len = 0;
     line->argv = NULL;
     line->argc = 0;
 }
@@ -321,6 +332,24 @@ static int command_line_split(const char *command, CommandLine *line) {
         *write++ = '\0';
     }
     line->argv[line->argc] = NULL;
+    line->storage_len = length + 1;
+
+    /* Expand a leading ~ so autostart/config commands work without a shell. */
+    const char *home = getenv("HOME");
+    if (home && home[0]) {
+        size_t home_len = strlen(home);
+        for (int i = 0; i < line->argc; i++) {
+            char *arg = line->argv[i];
+            if (arg[0] != '~') continue;
+            if (arg[1] != '\0' && arg[1] != '/') continue;
+            size_t rest_len = strlen(arg + 1);
+            char *expanded = malloc(home_len + rest_len + 1);
+            if (!expanded) continue;
+            memcpy(expanded, home, home_len);
+            memcpy(expanded + home_len, arg + 1, rest_len + 1);
+            line->argv[i] = expanded;
+        }
+    }
     return 0;
 }
 

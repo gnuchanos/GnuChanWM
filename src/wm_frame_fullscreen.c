@@ -124,35 +124,7 @@ void frame_publish_fullscreen_state(WmCore *core, WmFrame *frame, int on) {
         return;
     }
 
-    Atom actual_type = None;
-    int actual_format = 0;
-    unsigned long nitems = 0;
-    unsigned long bytes_after = 0;
-    unsigned char *data = NULL;
-    Atom states[8];
-    int count = 0;
-
-    if (XGetWindowProperty(core->display, frame->client, core->net_wm_state,
-                           0, 16, False, XA_ATOM, &actual_type, &actual_format,
-                           &nitems, &bytes_after, &data) == Success &&
-        actual_type == XA_ATOM && actual_format == 32 && data) {
-        Atom *atoms = (Atom *)data;
-        for (unsigned long i = 0; i < nitems && count < (int)(sizeof(states)/sizeof(states[0])); i++) {
-            if (atoms[i] == core->net_wm_state_fullscreen) {
-                continue;
-            }
-            states[count++] = atoms[i];
-        }
-    }
-    if (data) {
-        XFree(data);
-    }
-    if (on && count < (int)(sizeof(states)/sizeof(states[0]))) {
-        states[count++] = core->net_wm_state_fullscreen;
-    }
-    XChangeProperty(core->display, frame->client, core->net_wm_state,
-                    XA_ATOM, 32, PropModeReplace,
-                    (unsigned char *)states, count);
+    wm_state_set_atom(core, frame->client, core->net_wm_state_fullscreen, on);
 }
 
 /* Take the whole screen, or give it back. See wm_frame.h for the contract;

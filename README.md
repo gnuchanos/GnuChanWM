@@ -7,6 +7,10 @@ other programs from its own autostart list. It is written in C against Xlib, Xft
 freetype, Xcursor, Imlib2 and the compositor's Xcomposite, Xdamage and Xrender,
 plus Xrandr and Xss. It is Debian-only, on purpose.
 
+Managed windows share a compact classic frame with raised title-bar controls.
+The existing theme palette and each application's client-area rendering remain
+unchanged.
+
 ## Building
 
     git clone <repository-url> GnuChanWM
@@ -31,6 +35,35 @@ Restart and shutdown are requested through logind, with a graphical polkit
 authorization fallback when needed. These requests run separately from the
 window manager, so a delayed or denied request does not block the menu or
 desktop.
+
+## Window-manager requests
+
+Taskbars and pagers can activate or close managed windows through the EWMH
+requests supported by the manager. ICCCM `WM_CHANGE_STATE` requests can
+minimize or restore a window; its `WM_STATE` property is kept in sync with
+normal, iconic and withdrawn transitions. Transient dialogs follow their
+managed parent's workspace and are raised as a nested family. A modal
+transient keeps keyboard focus when its parent is requested and temporarily
+shields pointer input on its parent family. Minimizing a
+parent minimizes its transient family; restoring it restores only descendants
+minimized with that parent. If the parent is unmanaged while a child is alive,
+the child is detached and restored when it was hidden with the parent and is
+on the active workspace. `WM_TAKE_FOCUS` and `WM_DELETE_WINDOW` support is
+read from the client's current `WM_PROTOCOLS` list whenever focus or close is
+requested.
+
+## Input diagnostics
+
+Build the Xlib client used to inspect client-relative and root-relative pointer
+coordinates, `ConfigureNotify` coordinates, and clicks in nested child widgets:
+
+    cd src
+    gcc -std=c99 -Wall -Wextra $(pkg-config --cflags x11) \
+        tests/test_input_client.c $(pkg-config --libs x11) \
+        -o /tmp/gnuchanwm-input-test
+    /tmp/gnuchanwm-input-test
+
+The client logs each event to stdout. Press `q` or Escape to exit.
 
 ## Dependencies
 

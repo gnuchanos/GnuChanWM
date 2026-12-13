@@ -117,6 +117,7 @@ enum {
 typedef struct WmFrame {
     Window frame;        /* the manager's window: moved, drawn, dragged      */
     Window client;       /* the program's window, reparented inside it       */
+    int ignore_unmaps;   /* reparent-generated notifications for this client */
 
     int x, y;            /* where the frame sits on the screen               */
 
@@ -154,8 +155,13 @@ typedef struct WmFrame {
        desktop to bring it back from, so the way back is the switcher key, and
        an unmapped frame is what that key restores. */
     int minimized;       /* 1 while the frame is put away                    */
+    int minimized_by_parent; /* 1 when a transient parent hid this frame     */
     int maximized;       /* 1 while the client fills the screen              */
     int workspace;       /* which desktop this window is on (wm_workspace.h) */
+    Window transient_for;/* ICCCM parent client, or None                     */
+    int modal;           /* 1 while this transient blocks parent focus        */
+    Window modal_shield; /* InputOnly overlay blocking ancestor pointer input */
+    int modal_shield_active;
 
     /* 1 while the window is on every workspace (_NET_WM_DESKTOP 0xFFFFFFFF).
        Sticky windows are always shown in place on the current workspace. */
@@ -182,6 +188,9 @@ typedef struct WmFrame {
      * not seen this window since you sent it", and focusing it is exactly the
      * act of having seen it. */
     int moved;
+    int urgent;
+    Window window_group;
+    Window client_leader;
 
     /* The size the client's CONTENT is drawn at. It is kept as its own number
        because the frame's client_width is what is SHOWN, and the two can part
@@ -303,6 +312,16 @@ void wm_frame_resize(WmCore *core, WmFrame *frame, int width, int height);
 
 /* Put the frame above the other windows. */
 void wm_frame_raise(WmCore *core, WmFrame *frame);
+/* Restack a transient family as a unit for a client's ConfigureRequest. */
+void wm_frame_configure_stack(WmCore *core, WmFrame *frame,
+                              WmFrame *sibling, int stack_mode);
+/* Publish current or prospective decoration extents for an EWMH request. */
+void wm_frame_request_extents(WmCore *core, Window client);
+void wm_frame_sync_modal_shields(WmCore *core);
+WmFrame *wm_frame_find_by_modal_shield(WmCore *core, Window window);
+void wm_frame_update_transient(WmCore *core, WmFrame *frame);
+void wm_frame_update_hints(WmCore *core, WmFrame *frame);
+void wm_frame_follow_transients(WmCore *core, WmFrame *frame);
 
 /* Drop the frame. With client_gone the client is already destroyed and is not
    touched; otherwise it is put back on the root first, so a program that
@@ -315,6 +334,7 @@ void wm_frame_destroy(WmCore *core, WmFrame *frame, int client_gone);
    speak the protocol has no way to be asked and is killed, which is what every
    window manager does with one. */
 void wm_frame_close(WmCore *core, WmFrame *frame);
+void wm_frame_close_at(WmCore *core, WmFrame *frame, Time timestamp);
 
 /* Put the frame away, and bring it back. A minimised frame is unmapped; the
    switcher key restores it, because this desktop has no task list to click it

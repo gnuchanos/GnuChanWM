@@ -84,15 +84,10 @@ SOURCES = (
 HEADERS = (
     "wm_module.h", "wm_core.h", "wm_style.h", "wm_frame.h",
     "wm_frame_geometry.h", "wm_frame_internal.h", "wm_spawn.h",
-    "gnuchan_lang.h",
-)
-HEADERS = (
-    "wm_module.h", "wm_core.h", "wm_style.h", "wm_frame.h",
-    "wm_frame_geometry.h", "wm_frame_internal.h", "wm_spawn.h",
     "wm_theme.h",
     "wm_config.h", "wm_config_parser.h",
     "wm_workspace.h", "wm_desktop.h", "wm_image.h",
-    "wm_tray.h", "wm_switcher.h", "wm_randr.h",
+    "wm_tray.h", "wm_switcher.h", "wm_randr.h", "gnuchan_lang.h",
 )
 
 FALLBACK_TERMINAL = "xterm"

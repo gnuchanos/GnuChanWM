@@ -737,6 +737,24 @@ static WmMouseAction mouse_action_of(const char *written) {
 /* gcl_mouse.MouseBehavior(LeftClick=..., RightClick=..., ...) */
 static void set_mouse(WmConfig *config, const WmStatement *statement) {
     char text[WM_CONFIG_TEXT_LENGTH];
+    const WmValue *focus_policy =
+        wm_config_argument(statement, "FocusPolicy");
+    if (focus_policy) {
+        wm_config_value_text(focus_policy, text, sizeof(text));
+        if (strcasecmp(text, "click") == 0 ||
+            strcasecmp(text, "click_to_focus") == 0 ||
+            strcasecmp(text, "click-to-focus") == 0) {
+            config->focus_follows_mouse = 0;
+        } else if (strcasecmp(text, "sloppy") == 0 ||
+                   strcasecmp(text, "focus_follows_mouse") == 0 ||
+                   strcasecmp(text, "focus-follows-mouse") == 0) {
+            config->focus_follows_mouse = 1;
+        } else {
+            fprintf(stderr,
+                    "gnuchanwm: config: focus policy '%s' is not known "
+                    "(using focus-follows-mouse)\n", text);
+        }
+    }
     struct {
         const char *argument;
         WmMouseAction *destination;
@@ -1198,6 +1216,7 @@ void wm_config_defaults(WmConfig *config) {
     config->mouse_middle = WM_MOUSE_NONE;
     config->mouse_scroll_up = WM_MOUSE_SCROLL_UP;
     config->mouse_scroll_down = WM_MOUSE_SCROLL_DOWN;
+    config->focus_follows_mouse = 1;
 
     config->touchpad_tap_to_click = 1;
     config->touchpad_two_finger_scroll = 1;

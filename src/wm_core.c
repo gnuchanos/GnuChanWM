@@ -15,15 +15,18 @@
  */
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <stdint.h>
 #include <string.h>
 #include <sys/select.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
 #include <X11/XKBlib.h>
+#include <X11/Xutil.h>
 
 #include "wm_core.h"
 #include "wm_spawn.h"
@@ -121,6 +124,223 @@ static void core_ensure_session_bus(void) {
 
 Atom wm_atom(WmCore *core, const char *name) {
     return XInternAtom(core->display, name, False);
+}
+
+int wm_state_set_atom(WmCore *core, Window window, Atom state, int on) {
+    if (!core || !core->display || window == None || state == None) {
+        return -1;
+    }
+
+    Atom *states = NULL;
+    size_t count = 0;
+    size_t capacity = 0;
+    long offset = 0;
+    unsigned long bytes_after = 0;
+
+    do {
+        Atom actual_type = None;
+        int actual_format = 0;
+        unsigned long nitems = 0;
+        unsigned char *data = NULL;
+        int status = XGetWindowProperty(core->display, window,
+                                       core->net_wm_state, offset, 1024,
+                                       False, XA_ATOM, &actual_type,
+                                       &actual_format, &nitems, &bytes_after,
+                                       &data);
+        if (status != Success ||
+            (actual_type != None &&
+             (actual_type != XA_ATOM || actual_format != 32)) ||
+            (bytes_after > 0 && nitems == 0)) {
+            fprintf(stderr,
+                    "gnuchanwm: cannot read _NET_WM_STATE for window 0x%lx\n",
+                    (unsigned long)window);
+            if (data) {
+                XFree(data);
+            }
+            free(states);
+            return -1;
+        }
+
+        if (nitems > 0 && actual_type == XA_ATOM) {
+            size_t needed = count + (size_t)nitems;
+            if (needed < count || needed > SIZE_MAX / sizeof(*states)) {
+                fprintf(stderr,
+                        "gnuchanwm: _NET_WM_STATE is too large for window "
+                        "0x%lx\n", (unsigned long)window);
+                if (data) {
+                    XFree(data);
+                }
+                free(states);
+                return -1;
+            }
+            if (needed > capacity) {
+                size_t grown = capacity ? capacity : 16;
+                while (grown < needed) {
+                    if (grown > SIZE_MAX / 2) {
+                        grown = needed;
+                        break;
+                    }
+                    grown *= 2;
+                }
+                Atom *replacement =
+                    realloc(states, grown * sizeof(*states));
+                if (!replacement) {
+                    fprintf(stderr,
+                            "gnuchanwm: cannot allocate _NET_WM_STATE for "
+                            "window 0x%lx\n", (unsigned long)window);
+                    if (data) {
+                        XFree(data);
+                    }
+                    free(states);
+                    return -1;
+                }
+                states = replacement;
+                capacity = grown;
+            }
+
+            Atom *atoms = (Atom *)data;
+            for (unsigned long i = 0; i < nitems; i++) {
+                if (atoms[i] != state) {
+                    states[count++] = atoms[i];
+                }
+            }
+        }
+        if (data) {
+            XFree(data);
+        }
+
+        if (bytes_after > 0) {
+            if (nitems > (unsigned long)(LONG_MAX - offset)) {
+                fprintf(stderr,
+                        "gnuchanwm: _NET_WM_STATE offset overflow for "
+                        "window 0x%lx\n", (unsigned long)window);
+                free(states);
+                return -1;
+            }
+            offset += (long)nitems;
+        }
+    } while (bytes_after > 0);
+
+    if (on) {
+        if (count >= SIZE_MAX / sizeof(*states)) {
+            fprintf(stderr,
+                    "gnuchanwm: _NET_WM_STATE is too large for window "
+                    "0x%lx\n", (unsigned long)window);
+            free(states);
+            return -1;
+        }
+        Atom *replacement = realloc(states, (count + 1) * sizeof(*states));
+        if (!replacement) {
+            fprintf(stderr,
+                    "gnuchanwm: cannot allocate _NET_WM_STATE for window "
+                    "0x%lx\n", (unsigned long)window);
+            free(states);
+            return -1;
+        }
+        states = replacement;
+        states[count++] = state;
+    }
+
+    if (count > INT_MAX) {
+        fprintf(stderr,
+                "gnuchanwm: _NET_WM_STATE is too large for window 0x%lx\n",
+                (unsigned long)window);
+        free(states);
+        return -1;
+    }
+    XChangeProperty(core->display, window, core->net_wm_state, XA_ATOM, 32,
+                    PropModeReplace, (unsigned char *)states, (int)count);
+    free(states);
+    return 0;
+}
+
+int wm_state_has_atom(WmCore *core, Window window, Atom state, int *present) {
+    if (!core || !core->display || window == None || state == None ||
+        !present) {
+        return -1;
+    }
+
+    *present = 0;
+    long offset = 0;
+    unsigned long bytes_after = 0;
+    do {
+        Atom actual_type = None;
+        int actual_format = 0;
+        unsigned long nitems = 0;
+        unsigned char *data = NULL;
+        int status = XGetWindowProperty(core->display, window,
+                                        core->net_wm_state, offset, 1024,
+                                        False, XA_ATOM, &actual_type,
+                                        &actual_format, &nitems, &bytes_after,
+                                        &data);
+        if (status != Success ||
+            (actual_type != None &&
+             (actual_type != XA_ATOM || actual_format != 32)) ||
+            (bytes_after > 0 && nitems == 0)) {
+            fprintf(stderr,
+                    "gnuchanwm: cannot read _NET_WM_STATE for window 0x%lx\n",
+                    (unsigned long)window);
+            if (data) {
+                XFree(data);
+            }
+            return -1;
+        }
+
+        if (actual_type == XA_ATOM && actual_format == 32 && data) {
+            Atom *atoms = (Atom *)data;
+            for (unsigned long i = 0; i < nitems; i++) {
+                if (atoms[i] == state) {
+                    *present = 1;
+                    break;
+                }
+            }
+        }
+        if (data) {
+            XFree(data);
+        }
+        if (*present) {
+            return 0;
+        }
+
+        if (bytes_after > 0) {
+            if (nitems > (unsigned long)(LONG_MAX - offset)) {
+                fprintf(stderr,
+                        "gnuchanwm: _NET_WM_STATE offset overflow for "
+                        "window 0x%lx\n", (unsigned long)window);
+                return -1;
+            }
+            offset += (long)nitems;
+        }
+    } while (bytes_after > 0);
+
+    return 0;
+}
+
+int wm_client_supports_protocol(WmCore *core, Window window, Atom protocol) {
+    if (!core || !core->display || window == None || protocol == None) {
+        return 0;
+    }
+
+    Atom *protocols = NULL;
+    int count = 0;
+    if (!XGetWMProtocols(core->display, window, &protocols, &count)) {
+        if (protocols) {
+            XFree(protocols);
+        }
+        return 0;
+    }
+
+    int supported = 0;
+    for (int i = 0; i < count; i++) {
+        if (protocols[i] == protocol) {
+            supported = 1;
+            break;
+        }
+    }
+    if (protocols) {
+        XFree(protocols);
+    }
+    return supported;
 }
 
 /* Set while the substructure is being claimed, and the answer found while it
@@ -419,17 +639,19 @@ static void core_publish_supported(WmCore *core) {
         core->net_supporting_wm_check,
         core->net_wm_name,
         core->net_active_window,
+        core->net_close_window,
         core->net_client_list,
         core->net_wm_window_type,
         core->net_frame_extents,
-        /* _NET_WM_STATE and its fullscreen member. Both are advertised, and
-           both are advertised TOGETHER: a client that reads _NET_SUPPORTED to
-           decide whether the manager can be asked for fullscreen looks for the
-           pair, and a manager that listed only the property would be asked and
-           would not answer. */
+        core->net_request_frame_extents,
+        /* _NET_WM_STATE and the individual members implemented by this
+           manager. A client checks the state atom as well as the property
+           before sending a request. */
         core->net_wm_state,
         core->net_wm_state_fullscreen,
+        core->net_wm_state_modal,
         core->net_wm_state_focused,
+        core->net_wm_state_demands_attention,
         /* The desktop set, so a pager or dock knows the manager answers
            _NET_CURRENT_DESKTOP and _NET_WM_DESKTOP. */
         core->net_current_desktop,
@@ -559,15 +781,21 @@ int wm_core_init(WmCore *core) {
     core->net_supporting_wm_check = wm_atom(core, "_NET_SUPPORTING_WM_CHECK");
     core->net_wm_name = wm_atom(core, "_NET_WM_NAME");
     core->net_active_window = wm_atom(core, "_NET_ACTIVE_WINDOW");
+    core->net_close_window = wm_atom(core, "_NET_CLOSE_WINDOW");
     core->net_client_list = wm_atom(core, "_NET_CLIENT_LIST");
     core->net_wm_window_type = wm_atom(core, "_NET_WM_WINDOW_TYPE");
     core->net_wm_window_type_dock = wm_atom(core, "_NET_WM_WINDOW_TYPE_DOCK");
     core->net_frame_extents = wm_atom(core, "_NET_FRAME_EXTENTS");
+    core->net_request_frame_extents =
+        wm_atom(core, "_NET_REQUEST_FRAME_EXTENTS");
     core->net_wm_state = wm_atom(core, "_NET_WM_STATE");
     core->net_wm_state_fullscreen =
         wm_atom(core, "_NET_WM_STATE_FULLSCREEN");
+    core->net_wm_state_modal = wm_atom(core, "_NET_WM_STATE_MODAL");
     core->net_wm_state_focused =
         wm_atom(core, "_NET_WM_STATE_FOCUSED");
+    core->net_wm_state_demands_attention =
+        wm_atom(core, "_NET_WM_STATE_DEMANDS_ATTENTION");
     core->net_workarea = wm_atom(core, "_NET_WORKAREA");
     core->net_wm_strut = wm_atom(core, "_NET_WM_STRUT");
     core->net_wm_strut_partial = wm_atom(core, "_NET_WM_STRUT_PARTIAL");
@@ -575,6 +803,7 @@ int wm_core_init(WmCore *core) {
     core->net_number_of_desktops = wm_atom(core, "_NET_NUMBER_OF_DESKTOPS");
     core->net_wm_desktop = wm_atom(core, "_NET_WM_DESKTOP");
     core->wm_state = wm_atom(core, "WM_STATE");
+    core->wm_change_state = wm_atom(core, "WM_CHANGE_STATE");
     core->wm_protocols = wm_atom(core, "WM_PROTOCOLS");
     core->wm_delete_window = wm_atom(core, "WM_DELETE_WINDOW");
     core->wm_take_focus = wm_atom(core, "WM_TAKE_FOCUS");  /* CRITICAL FOR WINE */

@@ -117,9 +117,15 @@ static void frame_draw_button(WmCore *core, const WmFrame *frame, GC gc,
     XSetForeground(display, gc, frame_colour(frame, style->field));
     XFillRectangle(display, target, gc, x, y,
                    WM_BUTTON_SIZE, WM_BUTTON_SIZE);
+    XSetForeground(display, gc, frame_colour(frame, style->text));
+    XDrawLine(display, target, gc, x, y, x + WM_BUTTON_SIZE - 1, y);
+    XDrawLine(display, target, gc, x, y, x, y + WM_BUTTON_SIZE - 1);
+    XSetForeground(display, gc, frame_colour(frame, style->border_unfocused));
+    XDrawLine(display, target, gc, x + 1, y + WM_BUTTON_SIZE - 1,
+              x + WM_BUTTON_SIZE - 1, y + WM_BUTTON_SIZE - 1);
+    XDrawLine(display, target, gc, x + WM_BUTTON_SIZE - 1, y + 1,
+              x + WM_BUTTON_SIZE - 1, y + WM_BUTTON_SIZE - 1);
     XSetForeground(display, gc, frame_colour(frame, style->accent));
-    XDrawRectangle(display, target, gc, x, y,
-                   WM_BUTTON_SIZE - 1, WM_BUTTON_SIZE - 1);
 
     switch (button) {
     case WM_BUTTON_CLOSE:

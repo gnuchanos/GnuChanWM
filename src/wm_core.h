@@ -37,10 +37,12 @@ struct WmCore {
     Atom net_supporting_wm_check;
     Atom net_wm_name;
     Atom net_active_window;
+    Atom net_close_window;
     Atom net_client_list;
     Atom net_wm_window_type;
     Atom net_wm_window_type_dock;
     Atom net_frame_extents;
+    Atom net_request_frame_extents;
     /* The EWMH desktop atoms. _NET_CURRENT_DESKTOP and _NET_NUMBER_OF_DESKTOPS
        are published on the root so a pager or a dock can tell which workspace
        is current and how many there are; _NET_WM_DESKTOP is published on each
@@ -50,15 +52,14 @@ struct WmCore {
     Atom net_current_desktop;
     Atom net_number_of_desktops;
     Atom net_wm_desktop;
-    /* The EWMH state pair: the property a client writes to ask for fullscreen,
-       and the fullscreen member of it. Both are interned here because two
-       places name them — the manage module reads the ClientMessage, and the
-       frame module writes the state back into the property — and a manager
-       that interned them twice could get two different atoms for one name and
-       never see its own writes. */
+    /* EWMH state atoms used for fullscreen, modal focus and the active frame.
+       They are interned here because manage, focus and frame code share them;
+       one atom table keeps each protocol name consistent across modules. */
     Atom net_wm_state;
     Atom net_wm_state_fullscreen;
+    Atom net_wm_state_modal;
     Atom net_wm_state_focused;
+    Atom net_wm_state_demands_attention;
     /* The workspace rectangle, and the two properties a dock uses to reserve
        space of its own (_NET_WM_STRUT and its per-edge-spans variant). The
        workarea is published on the root and recomputed whenever a bar, a dock
@@ -68,6 +69,7 @@ struct WmCore {
     Atom net_wm_strut;
     Atom net_wm_strut_partial;
     Atom wm_state;
+    Atom wm_change_state;
     Atom wm_protocols;
     Atom wm_delete_window;
     Atom wm_take_focus;
@@ -119,11 +121,6 @@ struct WmCore {
     WmFrame frames[WM_MAX_FRAMES];
     int frame_count;
 
-    /* Unmap events to accept without treating them as the user hiding a
-       window. Reparenting a mapped client makes the server unmap it, and that
-       one unmap is ours, not the program's. */
-    int ignore_unmaps;
-
     int width;                /* the desktop's size; the wallpaper         */
     int height;               /* restarts from these when the screen is    */
                               /* resized                                   */
@@ -159,6 +156,12 @@ void wm_core_shutdown(WmCore *core);
 
 Atom wm_atom(WmCore *core, const char *name);
 
+/* Add or remove one member of a client's _NET_WM_STATE atom list without
+   discarding states managed by the client or another WM feature. */
+int wm_state_set_atom(WmCore *core, Window window, Atom state, int on);
+int wm_state_has_atom(WmCore *core, Window window, Atom state, int *present);
+int wm_client_supports_protocol(WmCore *core, Window window, Atom protocol);
+
 /* wm_core.c — publish how many desktops there are and which one is current,
    on the root, as _NET_NUMBER_OF_DESKTOPS and _NET_CURRENT_DESKTOP. Read by a
    pager or a dock. Called at start-up and again whenever the current desktop
@@ -179,6 +182,8 @@ int  wm_register(WmCore *core, const WmModule *module);
 /* focus is the one piece of state every other module reads and writes. */
 void wm_focus_set(WmCore *core, Window window);
 void wm_focus_click(WmCore *core, Window window);
+void wm_focus_clear(WmCore *core);
+void wm_focus_activate(WmCore *core, WmFrame *frame);
 
 /* The most recently used window other than the focused one, or NULL when
    there is none. This is what Alt+Tab goes to: the window the user was in

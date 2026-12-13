@@ -240,17 +240,18 @@ static void frame_resize_drag(WmCore *core, WmFrame *frame,
         height = frame->resize_height + dy;
     }
 
-    /* The pointer's size is snapped to the grid the client asked for before it
-       is applied, so the window is never a fraction of a cell — see the note
-       above WmSizeHints. A client that named no increments has one pixel as
-       its step and passes through unchanged. */
+    /* Apply the client's size bounds, increments and aspect interval before
+       the frame geometry is changed. */
     frame_read_size_hints(core, frame, &hints);
-    width = frame_hint_size(width, hints.base_width, hints.width_inc,
-                            hints.min_width > WM_RESIZE_MIN_WIDTH
-                                ? hints.min_width : WM_RESIZE_MIN_WIDTH);
-    height = frame_hint_size(height, hints.base_height, hints.height_inc,
-                             hints.min_height > WM_RESIZE_MIN_HEIGHT
-                                 ? hints.min_height : WM_RESIZE_MIN_HEIGHT);
+    int minimum_width = hints.min_width > WM_RESIZE_MIN_WIDTH
+                            ? hints.min_width : WM_RESIZE_MIN_WIDTH;
+    int minimum_height = hints.min_height > WM_RESIZE_MIN_HEIGHT
+                             ? hints.min_height : WM_RESIZE_MIN_HEIGHT;
+    int maximum_width = 0;
+    int maximum_height = 0;
+    frame_size_limits(core, frame, &maximum_width, &maximum_height);
+    frame_hint_geometry(&width, &height, &hints, minimum_width,
+                        minimum_height, maximum_width, maximum_height, 0);
 
     /* The drag stops at the desktop, like every other size path. Without this
        a window dragged bigger than the screen has its right and bottom edges

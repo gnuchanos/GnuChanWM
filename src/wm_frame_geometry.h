@@ -38,6 +38,23 @@ int frame_title_of(const WmFrame *frame);
 int frame_width(const WmFrame *frame);
 int frame_height(const WmFrame *frame);
 
+/* Move a changed frame so the client's PWinGravity reference point remains at
+   the same root position. old_* values describe the geometry before change. */
+void frame_preserve_gravity(WmFrame *frame, int gravity, int old_x, int old_y,
+                            int old_border, int old_title,
+                            int old_client_width, int old_client_height);
+
+/* Position a new frame: explicit ICCCM position hints take precedence, then
+   transient-parent centering, then the caller's monitor-centered fallback. */
+void frame_initial_position(WmFrame *frame, long hint_flags, int hint_x,
+                            int hint_y, const WmFrame *transient_parent,
+                            int fallback_x, int fallback_y);
+
+/* Keep a frame inside an area when it fits; oversized frames retain their
+   right/bottom overflow but keep the title bar reachable. */
+void frame_clamp_position_to_area(WmFrame *frame, int area_x, int area_y,
+                                  int area_width, int area_height);
+
 /* The border width the desktop's style asks for, clamped to what may be drawn.
    The frame keeps its own copy in WmFrame.border; this is what that copy is
    taken from. */
