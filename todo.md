@@ -43,7 +43,7 @@ Openbox kaynak incelemesi ile `src/` kaynaklarinin karsilastirmasindan olusturul
 
 ### P2 — EWMH ve uygulama uyumlulugu
 
-- [ ] `_NET_SUPPORTED` listesini yalnizca gercekten uygulanan atomlarla eslestir.
+- [x] `_NET_SUPPORTED` listesini yalnizca gercekten uygulanan atomlarla eslestir.
 - [x] `_NET_FRAME_EXTENTS` property'sini yonetilen client'ta yayinla ve unmanage sirasinda sil.
 - [x] `_NET_REQUEST_FRAME_EXTENTS` istegine map oncesinde dogru `CARDINAL/32` extents degerleriyle yanit ver.
 - [ ] `_NET_WM_MOVERESIZE` ve client kaynakli move/resize taleplerini klavye, pointer ve cancel yonleriyle uygula.
