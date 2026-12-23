@@ -5,6 +5,7 @@
 
 #include <assert.h>
 #include <string.h>
+#include <X11/extensions/XTest.h>
 
 static Window focused_client;
 
@@ -16,6 +17,26 @@ void wm_frame_draw(WmCore *core, WmFrame *frame) {
 void wm_focus_set(WmCore *core, Window window) {
     (void)core;
     focused_client = window;
+}
+
+void wm_focus_clear(WmCore *core) {
+    (void)core;
+}
+
+void wm_focus_activate(WmCore *core, WmFrame *frame) {
+    for (int depth = 0; frame && frame->minimized_by_parent &&
+                         depth < WM_MAX_FRAMES; depth++) {
+        WmFrame *parent = wm_frame_find(core, frame->transient_for);
+        if (!parent || !parent->minimized) {
+            break;
+        }
+        frame = parent;
+    }
+    if (frame->minimized) {
+        wm_frame_restore(core, frame);
+    }
+    wm_frame_raise(core, frame);
+    wm_focus_set(core, frame->client);
 }
 
 void wm_workspace_switch(WmCore *core, int workspace) {
@@ -197,20 +218,34 @@ int main(void) {
     assert(!XCheckWindowEvent(client_display, widget,
                               ButtonPressMask | ButtonReleaseMask, &event));
 
+    Window pointer_child = None;
+    int root_x = 0;
+    int root_y = 0;
+    assert(XTranslateCoordinates(client_display, widget,
+                                 RootWindow(client_display, core.screen),
+                                 5, 5, &root_x, &root_y, &pointer_child));
+    assert(XTestFakeMotionEvent(display, core.screen, root_x, root_y,
+                                CurrentTime));
+    assert(XTestFakeButtonEvent(display, Button1, True, CurrentTime));
+    assert(XTestFakeButtonEvent(display, Button1, False, CurrentTime));
+    XSync(display, False);
+    XSync(client_display, False);
+    assert(XCheckTypedWindowEvent(display, core.frames[1].modal_shield,
+                                  ButtonPress, &event));
+    assert(!XCheckWindowEvent(client_display, widget,
+                              ButtonPressMask | ButtonReleaseMask, &event));
+
     core.frames[2].modal = 0;
     wm_frame_sync_modal_shields(&core);
     XSync(display, False);
-    memset(&event, 0, sizeof(event));
-    event.xbutton.type = ButtonPress;
-    event.xbutton.display = client_display;
-    event.xbutton.window = widget;
-    event.xbutton.root = RootWindow(client_display, core.screen);
-    event.xbutton.button = Button1;
-    event.xbutton.same_screen = True;
-    assert(XSendEvent(client_display, widget, False, ButtonPressMask, &event));
+    assert(XTestFakeMotionEvent(display, core.screen, root_x, root_y,
+                                CurrentTime));
+    assert(XTestFakeButtonEvent(display, Button1, True, CurrentTime));
+    assert(XTestFakeButtonEvent(display, Button1, False, CurrentTime));
+    XSync(display, False);
     XSync(client_display, False);
-    assert(XCheckWindowEvent(client_display, widget,
-                             ButtonPressMask | ButtonReleaseMask, &event));
+    assert(XCheckTypedWindowEvent(client_display, widget, ButtonPress, &event));
+    assert(XCheckTypedWindowEvent(client_display, widget, ButtonRelease, &event));
 
     XCloseDisplay(client_display);
 

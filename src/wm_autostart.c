@@ -74,7 +74,7 @@ static void start_xdg_autostart(void) {
     while ((ent = readdir(dir)) != NULL) {
         size_t nlen = strlen(ent->d_name);
         if (nlen < 9 || strcmp(ent->d_name + nlen - 8, ".desktop") != 0) continue;
-        char path[1200];
+        char path[sizeof(dirpath) + sizeof(ent->d_name) + 2];
         snprintf(path, sizeof(path), "%s/%s", dirpath, ent->d_name);
         FILE *f = fopen(path, "r");
         if (!f) continue;

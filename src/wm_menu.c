@@ -738,9 +738,14 @@ static void menu_read_desktop_file(const char *path) {
         if (run_in_terminal && command[0]) {
             const char *term = wm_terminal_program();
             if (term && term[0]) {
-                char wrapped[MENU_COMMAND_LENGTH];
+                char wrapped[MENU_COMMAND_LENGTH * 2 + 4];
                 snprintf(wrapped, sizeof(wrapped), "%s -e %s", term, command);
-                snprintf(command, sizeof(command), "%s", wrapped);
+                size_t wrapped_length = strlen(wrapped);
+                if (wrapped_length >= sizeof(command)) {
+                    wrapped_length = sizeof(command) - 1;
+                }
+                memcpy(command, wrapped, wrapped_length);
+                command[wrapped_length] = '\0';
             }
         }
         menu_add_app(name, command, categories);
@@ -1841,7 +1846,7 @@ static void editor_draw(WmCore *core) {
         XSetForeground(dpy,gc,core->style.background);
         XFillRectangle(dpy,d,gc,ed_prop_x+13,py+1,ed_prop_w-26,ph-2);
         ed_text(core,d,ed_prop_x+20,py+24,ed_prop_w-40,gnuchan_lang_t("wm_editor_preview"),core->style.text_muted);
-        char preview[256];
+        char preview[600];
         if(ed_bar_insets && shown_bar){
             snprintf(preview,sizeof(preview),"L=%d  R=%d  U=%d  D=%d",
                      shown_bar->left_empty,shown_bar->right_empty,

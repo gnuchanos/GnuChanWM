@@ -421,6 +421,45 @@ static void core_publish_client_list(WmCore *core) {
                     (unsigned char *)clients, client_count);
 }
 
+/* Publish managed clients in bottom-to-top root stacking order, as required
+   by EWMH. XQueryTree returns children in that order. A WM frame is the root
+   child; its client is one level below it, so translate only root children
+   that match a live frame and omit bars, menus and unmanaged docks. */
+void core_publish_client_list_stacking(WmCore *core) {
+    if (!core || !core->display || core->root == None ||
+        core->net_client_list_stacking == None) {
+        return;
+    }
+
+    Window root_return = None;
+    Window parent_return = None;
+    Window *children = NULL;
+    unsigned int child_count = 0;
+    if (!XQueryTree(core->display, core->root, &root_return, &parent_return,
+                    &children, &child_count)) {
+        return;
+    }
+
+    Window clients[WM_MAX_FRAMES];
+    int client_count = 0;
+    for (unsigned int child = 0; child < child_count; child++) {
+        for (int i = 0; i < core->frame_count && i < WM_MAX_FRAMES; i++) {
+            if (core->frames[i].frame == children[child] &&
+                core->frames[i].client != None) {
+                clients[client_count++] = core->frames[i].client;
+                break;
+            }
+        }
+    }
+    if (children) {
+        XFree(children);
+    }
+
+    XChangeProperty(core->display, core->root,
+                    core->net_client_list_stacking, XA_WINDOW, 32,
+                    PropModeReplace, (unsigned char *)clients, client_count);
+}
+
 /* Publish how many desktops there are and which one is current, on the root.
    Both are read by a pager or a dock; the number is a plain cardinal and the
    current one is an index into it. Called at start-up, on every switch, and
@@ -641,6 +680,7 @@ static void core_publish_supported(WmCore *core) {
         core->net_active_window,
         core->net_close_window,
         core->net_client_list,
+        core->net_client_list_stacking,
         core->net_wm_window_type,
         core->net_frame_extents,
         core->net_request_frame_extents,
@@ -783,6 +823,8 @@ int wm_core_init(WmCore *core) {
     core->net_active_window = wm_atom(core, "_NET_ACTIVE_WINDOW");
     core->net_close_window = wm_atom(core, "_NET_CLOSE_WINDOW");
     core->net_client_list = wm_atom(core, "_NET_CLIENT_LIST");
+    core->net_client_list_stacking =
+        wm_atom(core, "_NET_CLIENT_LIST_STACKING");
     core->net_wm_window_type = wm_atom(core, "_NET_WM_WINDOW_TYPE");
     core->net_wm_window_type_dock = wm_atom(core, "_NET_WM_WINDOW_TYPE_DOCK");
     core->net_frame_extents = wm_atom(core, "_NET_FRAME_EXTENTS");
@@ -838,6 +880,7 @@ int wm_core_init(WmCore *core) {
     core->check_window = core_create_check_window(core);
     core_publish_supported(core);
     core_publish_client_list(core);
+    core_publish_client_list_stacking(core);
     /* How many desktops there are, and which is current, published before
        anything can be placed on one. A dock reads these to decide which
        workspace to show. */
@@ -933,6 +976,7 @@ static void core_dispatch(WmCore *core, XEvent *event) {
     if (event->type == MapNotify || event->type == UnmapNotify ||
         event->type == DestroyNotify) {
         core_publish_client_list(core);
+        core_publish_client_list_stacking(core);
         /* Recomputing the workarea means walking every root child and reading
            strut properties: expensive, and on a busy client (Steam, or a game
            creating helper windows) it blocks the event loop long enough to look

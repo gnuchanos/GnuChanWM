@@ -39,6 +39,7 @@ struct WmCore {
     Atom net_active_window;
     Atom net_close_window;
     Atom net_client_list;
+    Atom net_client_list_stacking;
     Atom net_wm_window_type;
     Atom net_wm_window_type_dock;
     Atom net_frame_extents;
@@ -167,6 +168,7 @@ int wm_client_supports_protocol(WmCore *core, Window window, Atom protocol);
    pager or a dock. Called at start-up and again whenever the current desktop
    changes (wm_workspace.c) or the number does (a reload). */
 void core_publish_desktops(WmCore *core);
+void core_publish_client_list_stacking(WmCore *core);
 
 /* wm_core.c — recompute and publish _NET_WORKAREA. The rectangle is the screen
    less the configured bars and less every viewable client's strut, and it is

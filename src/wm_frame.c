@@ -528,6 +528,7 @@ void wm_frame_raise(WmCore *core, WmFrame *frame) {
        over it covers it and the bar is seen again the moment the window moves
        off. */
     XFlush(core->display);
+    core_publish_client_list_stacking(core);
 }
 
 static void frame_collect_transient_tree(WmCore *core, WmFrame *frame,
@@ -723,6 +724,7 @@ void wm_frame_configure_stack(WmCore *core, WmFrame *frame,
     }
     frame_restack_family(core, family, family_count, direction, anchor);
     XFlush(core->display);
+    core_publish_client_list_stacking(core);
 }
 
 static void frame_follow_transient_children(WmCore *core, WmFrame *parent,

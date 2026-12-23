@@ -1,0 +1,23 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  build-and-x11-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build and Xvfb dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config xvfb xauth \
+            libx11-dev libxft-dev libfreetype-dev libxcursor-dev \
+            libimlib2-dev libxcomposite-dev libxdamage-dev libxrender-dev \
+            libxrandr-dev libxss-dev libxfixes-dev libgl-dev libxtst-dev
+      - name: Build window manager
+        run: python3 src/makefile.py build
+      - name: Run Xvfb regression tests
+        run: src/tests/run_ci.sh

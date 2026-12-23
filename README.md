@@ -65,6 +65,18 @@ coordinates, `ConfigureNotify` coordinates, and clicks in nested child widgets:
 
 The client logs each event to stdout. Press `q` or Escape to exit.
 
+The CI regression subset can be run locally on Debian with `xvfb` and `xauth`
+installed:
+
+    src/tests/run_ci.sh
+
+It checks the screenshot bindings without an X server, then builds and runs
+the `_NET_WM_STATE`, `WM_PROTOCOLS`, manage/configure geometry, EWMH client
+stacking, frame redraw, transient-family and real-pointer modal-shield X11 regressions in isolated
+Xvfb servers. It also checks the build script's Python syntax and runs
+`git diff --check`. The interactive Wine acceptance matrix remains a separate
+session test.
+
 ## Dependencies
 
 The makefile probes for these headers and installs the matching package when one

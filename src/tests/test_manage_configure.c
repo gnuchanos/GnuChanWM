@@ -3,6 +3,7 @@
 #include "../wm_frame_internal.h"
 
 #include <assert.h>
+#include <stdlib.h>
 #include <string.h>
 #include <X11/Xutil.h>
 
@@ -38,6 +39,45 @@ static int child_index(Display *display, Window parent, Window target) {
         XFree(children);
     }
     return index;
+}
+
+static long client_wm_state(WmCore *core, WmFrame *frame) {
+    Atom actual_type = None;
+    int actual_format = 0;
+    unsigned long count = 0;
+    unsigned long bytes_after = 0;
+    unsigned char *data = NULL;
+    assert(XGetWindowProperty(core->display, frame->client, core->wm_state,
+                              0, 2, False, core->wm_state, &actual_type,
+                              &actual_format, &count, &bytes_after,
+                              &data) == Success);
+    assert(actual_type == core->wm_state && actual_format == 32 && count == 2);
+    long state = ((long *)data)[0];
+    XFree(data);
+    return state;
+}
+
+static void assert_stacking_clients(WmCore *core, const Window *expected,
+                                    unsigned long expected_count) {
+    Atom actual_type = None;
+    int actual_format = 0;
+    unsigned long count = 0;
+    unsigned long bytes_after = 0;
+    unsigned char *data = NULL;
+    assert(XGetWindowProperty(core->display, core->root,
+                              core->net_client_list_stacking, 0,
+                              WM_MAX_FRAMES, False, XA_WINDOW, &actual_type,
+                              &actual_format, &count, &bytes_after,
+                              &data) == Success);
+    assert(actual_type == XA_WINDOW && actual_format == 32);
+    assert(count == expected_count && bytes_after == 0);
+    Window *actual = (Window *)data;
+    for (unsigned long i = 0; i < count; i++) {
+        assert(actual[i] == expected[i]);
+    }
+    if (data) {
+        XFree(data);
+    }
 }
 
 int main(void) {
@@ -90,13 +130,16 @@ int main(void) {
     core.net_wm_state_demands_attention =
         wm_atom(&core, "_NET_WM_STATE_DEMANDS_ATTENTION");
     core.net_active_window = wm_atom(&core, "_NET_ACTIVE_WINDOW");
+    core.net_client_list_stacking =
+        wm_atom(&core, "_NET_CLIENT_LIST_STACKING");
     core.net_wm_name = wm_atom(&core, "_NET_WM_NAME");
     core.net_frame_extents = wm_atom(&core, "_NET_FRAME_EXTENTS");
     core.net_request_frame_extents =
         wm_atom(&core, "_NET_REQUEST_FRAME_EXTENTS");
     core.frame_count = 3;
-    assert(wm_config_load(&core.config,
-                          "/home/archkubi/Github/GnuChanWM/src/config/config.conf") == 0);
+    const char *config_path = getenv("GNUCHANWM_TEST_CONFIG");
+    assert(config_path != NULL && config_path[0] != '\0');
+    assert(wm_config_load(&core.config, config_path) == 0);
     assert(core.config.focus_follows_mouse == 1);
     core.frames[0].frame = frame_a;
     core.frames[0].client = client_a;
@@ -380,6 +423,60 @@ int main(void) {
     assert(extents[3] == (unsigned long)style_border_width(&core));
     XFree(extents_data);
 
+    XClientMessageEvent state_request = {0};
+    state_request.type = ClientMessage;
+    state_request.display = wm_display;
+    state_request.window = client_a;
+    state_request.message_type = core.net_wm_state;
+    state_request.format = 32;
+    state_request.data.l[0] = 1;
+    state_request.data.l[1] = (long)core.net_wm_state_modal;
+    wm_manage_module.event(&core, (XEvent *)&state_request);
+    assert(core.frames[0].modal);
+    int modal_present = 0;
+    assert(wm_state_has_atom(&core, client_a, core.net_wm_state_modal,
+                             &modal_present) == 0);
+    assert(modal_present);
+
+    Atom modal_state = core.net_wm_state_modal;
+    XChangeProperty(client_display, client_a, core.net_wm_state, XA_ATOM, 32,
+                    PropModeReplace, (unsigned char *)&modal_state, 1);
+    XSync(client_display, False);
+    XPropertyEvent state_property = {0};
+    state_property.type = PropertyNotify;
+    state_property.display = wm_display;
+    state_property.window = client_a;
+    state_property.atom = core.net_wm_state;
+    state_property.state = PropertyNewValue;
+    wm_manage_module.event(&core, (XEvent *)&state_property);
+    assert(core.frames[0].modal);
+
+    XDeleteProperty(client_display, client_a, core.net_wm_state);
+    XSync(client_display, False);
+    state_property.state = PropertyDelete;
+    wm_manage_module.event(&core, (XEvent *)&state_property);
+    assert(!core.frames[0].modal);
+    state_request.data.l[0] = 3;
+    wm_manage_module.event(&core, (XEvent *)&state_request);
+    assert(!core.frames[0].modal);
+
+    state_request.data.l[0] = 1;
+    state_request.data.l[1] = (long)core.net_wm_state_fullscreen;
+    wm_manage_module.event(&core, (XEvent *)&state_request);
+    assert(wm_frame_is_fullscreen(&core.frames[0]));
+    XChangeProperty(client_display, client_a, core.net_wm_state, XA_ATOM, 32,
+                    PropModeReplace,
+                    (unsigned char *)&core.net_wm_state_fullscreen, 1);
+    XSync(client_display, False);
+    state_property.state = PropertyNewValue;
+    wm_manage_module.event(&core, (XEvent *)&state_property);
+    assert(wm_frame_is_fullscreen(&core.frames[0]));
+    XDeleteProperty(client_display, client_a, core.net_wm_state);
+    XSync(client_display, False);
+    state_property.state = PropertyDelete;
+    wm_manage_module.event(&core, (XEvent *)&state_property);
+    assert(!wm_frame_is_fullscreen(&core.frames[0]));
+
     XMapWindow(client_display, test_root);
     XMapWindow(client_display, frame_a);
     XMapWindow(client_display, client_a);
@@ -395,6 +492,59 @@ int main(void) {
         XNextEvent(wm_display, &map_event);
         wm_manage_module.event(&core, &map_event);
     }
+
+    XClientMessageEvent active_request = {0};
+    active_request.type = ClientMessage;
+    active_request.display = wm_display;
+    active_request.window = client_a;
+    active_request.message_type = core.net_active_window;
+    active_request.format = 32;
+    core.last_user_time = 100;
+    active_request.data.l[0] = 1;
+    active_request.data.l[1] = 99;
+    wm_manage_module.event(&core, (XEvent *)&active_request);
+    assert(core.focused == None);
+    active_request.data.l[1] = 0;
+    wm_manage_module.event(&core, (XEvent *)&active_request);
+    assert(core.focused == None);
+    active_request.data.l[0] = 2;
+    wm_manage_module.event(&core, (XEvent *)&active_request);
+    assert(core.focused == client_a);
+
+    XClientMessageEvent change_state = {0};
+    change_state.type = ClientMessage;
+    change_state.display = wm_display;
+    change_state.window = client_a;
+    change_state.message_type = core.wm_change_state;
+    change_state.format = 32;
+    change_state.data.l[0] = IconicState;
+    wm_manage_module.event(&core, (XEvent *)&change_state);
+    assert(core.frames[0].minimized);
+    assert(client_wm_state(&core, &core.frames[0]) == IconicState);
+    change_state.data.l[0] = NormalState;
+    wm_manage_module.event(&core, (XEvent *)&change_state);
+    assert(!core.frames[0].minimized);
+    assert(client_wm_state(&core, &core.frames[0]) == NormalState);
+
+    Atom delete_window = wm_atom(&core, "WM_DELETE_WINDOW");
+    assert(XSetWMProtocols(client_display, client_a, &delete_window, 1));
+    XSync(client_display, False);
+    XClientMessageEvent close_request = {0};
+    close_request.type = ClientMessage;
+    close_request.display = wm_display;
+    close_request.window = client_a;
+    close_request.message_type = core.net_close_window;
+    close_request.format = 32;
+    close_request.data.l[0] = 123;
+    wm_manage_module.event(&core, (XEvent *)&close_request);
+    XSync(wm_display, False);
+    XSync(client_display, False);
+    XEvent delete_event;
+    assert(XCheckTypedWindowEvent(client_display, client_a, ClientMessage,
+                                  &delete_event));
+    assert(delete_event.xclient.message_type == wm_atom(&core, "WM_PROTOCOLS"));
+    assert((Atom)delete_event.xclient.data.l[0] == delete_window);
+    assert(delete_event.xclient.data.l[1] == 123);
 
     XResizeWindow(client_display, client_a, 90, 52);
     XSync(client_display, False);
@@ -474,6 +624,8 @@ int main(void) {
     int b_position = child_index(wm_display, test_root, frame_b);
     int c_position = child_index(wm_display, test_root, frame_c);
     assert(c_position < a_position && a_position < b_position);
+    Window expected_stack[] = {client_c, client_a, client_b};
+    assert_stacking_clients(&core, expected_stack, 3);
 
     request.value_mask = CWSibling | CWStackMode;
     request.above = client_c;
@@ -484,6 +636,8 @@ int main(void) {
     b_position = child_index(wm_display, test_root, frame_b);
     c_position = child_index(wm_display, test_root, frame_c);
     assert(a_position < b_position && b_position < c_position);
+    Window expected_reverse[] = {client_a, client_b, client_c};
+    assert_stacking_clients(&core, expected_reverse, 3);
 
     request.detail = TopIf;
     wm_manage_module.event(&core, (XEvent *)&request);
