@@ -374,10 +374,26 @@ static int core_x_error(Display *display, XErrorEvent *error) {
         claim_refused = 1;
         return 0;
     }
+    /* ChangeWindowAttributes carries XSelectInput and XChangeWindowAttributes;
+       the two grab requests have their own protocol request numbers. Unlike
+       stale drawables, failures here can leave client input or WM gestures
+       broken, so preserve their request/resource details in the log. */
+    int input_request = error->request_code == 2 ||
+                        error->request_code == 26 ||
+                        error->request_code == 28;
     /* Common harmless races during compositor/window teardown. */
     if (error->error_code == BadWindow ||
         error->error_code == BadPixmap || error->error_code == BadDrawable ||
         error->request_code == 132 || error->request_code == 144) {
+        if (input_request) {
+            char text[256];
+            XGetErrorText(display, error->error_code, text, sizeof(text));
+            fprintf(stderr,
+                    "gnuchanwm: X input request failed: %s "
+                    "(request %d.%d, resource 0x%lx)\n",
+                    text, error->request_code, error->minor_code,
+                    (unsigned long)error->resourceid);
+        }
         return 0;
     }
     char text[256];
@@ -936,7 +952,68 @@ static void core_call_ticks(WmCore *core) {
     }
 }
 
+static int core_debug_enabled(void) {
+    const char *value = getenv("GNUCHANWM_DEBUG");
+    return value && value[0] && strcmp(value, "0") != 0;
+}
+
+/* One opt-in event trace keeps the default session quiet. The caller can set
+   GNUCHANWM_DEBUG=1 before starting the WM to inspect routing and geometry. */
+static void core_debug_event(const XEvent *event) {
+    if (!core_debug_enabled()) return;
+
+    Window window = None;
+    int x = 0, y = 0, width = 0, height = 0;
+    unsigned int state = 0;
+    unsigned long detail = 0;
+    switch (event->type) {
+    case KeyPress: case KeyRelease:
+        window = event->xkey.window; x = event->xkey.x; y = event->xkey.y;
+        state = event->xkey.state; detail = event->xkey.keycode;
+        break;
+    case ButtonPress: case ButtonRelease:
+        window = event->xbutton.window; x = event->xbutton.x; y = event->xbutton.y;
+        state = event->xbutton.state; detail = event->xbutton.button;
+        break;
+    case MotionNotify:
+        window = event->xmotion.window; x = event->xmotion.x; y = event->xmotion.y;
+        state = event->xmotion.state;
+        break;
+    case EnterNotify: case LeaveNotify:
+        window = event->xcrossing.window; x = event->xcrossing.x; y = event->xcrossing.y;
+        state = event->xcrossing.state; detail = event->xcrossing.mode;
+        break;
+    case ConfigureRequest:
+        window = event->xconfigurerequest.window; x = event->xconfigurerequest.x;
+        y = event->xconfigurerequest.y; width = event->xconfigurerequest.width;
+        height = event->xconfigurerequest.height;
+        detail = event->xconfigurerequest.value_mask;
+        break;
+    case ConfigureNotify:
+        window = event->xconfigure.window; x = event->xconfigure.x;
+        y = event->xconfigure.y; width = event->xconfigure.width;
+        height = event->xconfigure.height;
+        break;
+    case FocusIn: case FocusOut:
+        window = event->xfocus.window; detail = event->xfocus.mode;
+        break;
+    case MapRequest: window = event->xmaprequest.window; break;
+    case MapNotify: window = event->xmap.window; break;
+    case UnmapNotify: window = event->xunmap.window; break;
+    case DestroyNotify: window = event->xdestroywindow.window; break;
+    case PropertyNotify: window = event->xproperty.window; detail = event->xproperty.atom; break;
+    case ClientMessage: window = event->xclient.window; detail = event->xclient.message_type; break;
+    case CreateNotify: window = event->xcreatewindow.window; break;
+    case ReparentNotify: window = event->xreparent.window; break;
+    default: break;
+    }
+    fprintf(stderr, "gnuchanwm: debug event=%d window=0x%lx detail=%lu "
+                    "state=0x%x xy=%d,%d size=%dx%d\n",
+            event->type, (unsigned long)window, detail, state, x, y, width, height);
+}
+
 static void core_dispatch(WmCore *core, XEvent *event) {
+    core_debug_event(event);
     /* Remember when the user last did something. _NET_ACTIVE_WINDOW requests
        carry the timestamp of the event that caused them, and comparing the two
        is what tells a dock click (new) from a program raising itself (old). */

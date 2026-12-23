@@ -38,8 +38,8 @@ Openbox kaynak incelemesi ile `src/` kaynaklarinin karsilastirmasindan olusturul
 
 - [ ] Broadcast eden `core_dispatch()` yerine event type/window ID tabanli merkezi dispatch tablosu kur.
 - [ ] Frame, client, client child, desktop, menu, tray ve support window sahipligini kaydet; event aninda tekrar `XQueryTree` sorgulama.
-- [ ] X hata raporlamasinda grab/select/attribute isteklerinin hata kodu, request ve resource ID bilgisini ver; kritik grab hatalarini acikca raporla.
-- [ ] Varsayilan oturumda sessiz kalan, acilabilir debug logu ekle: event/window, crossing bilgisi, button/state, koordinatlar, grab, focus ve configure request.
+- [x] X hata raporlamasinda grab/select/attribute isteklerinin hata kodu, request ve resource ID bilgisini ver; kritik grab hatalarini acikca raporla.
+- [x] Varsayilan oturumda sessiz kalan, acilabilir debug logu ekle: event/window, crossing bilgisi, button/state, koordinatlar, grab, focus ve configure request.
 
 ### P2 — EWMH ve uygulama uyumlulugu
 

@@ -145,9 +145,17 @@ static void frame_begin_drag(WmCore *core, WmFrame *frame, XButtonEvent *press) 
     /* The pointer is taken for the length of the drag. Without this a fast
        drag leaves the frame and the motion stops arriving, and the window
        stops following the hand. */
-    XGrabPointer(core->display, frame->frame, False,
-                 PointerMotionMask | ButtonReleaseMask,
-                 GrabModeAsync, GrabModeAsync, None, None, CurrentTime);
+    int grab_status = XGrabPointer(core->display, frame->frame, False,
+                                   PointerMotionMask | ButtonReleaseMask,
+                                   GrabModeAsync, GrabModeAsync,
+                                   None, None, CurrentTime);
+    if (grab_status != GrabSuccess) {
+        frame->dragging = 0;
+        fprintf(stderr,
+                "gnuchanwm: XGrabPointer drag failed for frame 0x%lx "
+                "(status %d)\n",
+                (unsigned long)frame->frame, grab_status);
+    }
 }
 
 static void frame_end_drag(WmCore *core, WmFrame *frame) {
@@ -206,9 +214,17 @@ static void frame_begin_resize(WmCore *core, WmFrame *frame,
     /* A resize is measured from where it began, not from the last motion, so
        the numbers above are the ones every later motion is applied to. That is
        what makes a drag that is taken back undo itself exactly. */
-    XGrabPointer(core->display, frame->frame, False,
-                 PointerMotionMask | ButtonReleaseMask,
-                 GrabModeAsync, GrabModeAsync, None, None, CurrentTime);
+    int grab_status = XGrabPointer(core->display, frame->frame, False,
+                                   PointerMotionMask | ButtonReleaseMask,
+                                   GrabModeAsync, GrabModeAsync,
+                                   None, None, CurrentTime);
+    if (grab_status != GrabSuccess) {
+        frame->resizing = 0;
+        fprintf(stderr,
+                "gnuchanwm: XGrabPointer resize failed for frame 0x%lx "
+                "(status %d)\n",
+                (unsigned long)frame->frame, grab_status);
+    }
 }
 
 /* One motion of a resize, from the pointer's absolute place. */
@@ -364,6 +380,14 @@ static void frame_event(WmCore *core, XEvent *event) {
         if (!frame) {
             break;
         }
+
+        /* A normal click on the frame must use the same activation path as
+           Alt+click. Focus alone cannot switch back to another workspace or
+           restore a minimized frame, and it does not consistently bring the
+           requested frame above its siblings. Activate before handling the
+           title-bar controls or starting a drag. */
+        wm_frame_activate(core, frame);
+
         WmFrameButton button = button_at(frame, event->xbutton.x,
                                          event->xbutton.y);
         if (button == WM_BUTTON_CLOSE) {
