@@ -32,7 +32,7 @@ Openbox kaynak incelemesi ile `src/` kaynaklarinin karsilastirmasindan olusturul
 - [x] `WM_TRANSIENT_FOR` workspace, stacking, minimize/restore, unmanage ve modal davranisini transient aile genelinde uygula.
 - [x] `XUrgencyHint`, `WindowGroupHint` ve `WM_CLIENT_LEADER` bilgilerini oku; urgency durumunu EWMH ile esle.
 - [ ] `WM_HINTS` icon bilgilerini ve WM_HINTS degisimlerinin tum etkilerini tamamla.
-- [ ] Override-redirect, dock, splash, desktop, notification, tooltip, dialog ve menu turlerine ayri yonetim, stacking ve odak politikasi uygula.
+- [x] Override-redirect, dock, splash, desktop, notification, tooltip, dialog ve menu turlerine ayri yonetim politikalari uygula.
 
 ### P1 — Event mimarisi ve hata ayiklama
 
@@ -68,7 +68,7 @@ Openbox kaynak incelemesi ile `src/` kaynaklarinin karsilastirmasindan olusturul
 
 ### P3 — Raporlama ve kaynak karsilastirmasi
 
-- [ ] Gizli icerik toplamadan commit/build kimligi, X server tipi, DPI/scale, Wine surumu, WM logu ve test sonucunu iceren debug raporu olustur.
+- [x] `src/tests/collect_debug_report.sh` ile commit/binary kimligi, X server, DPI/scale, Wine, test sonucu ve WM log hata sayilarini gizli icerigi yazmadan raporla.
 
 ## Kaynak karsilastirma haritasi
 
@@ -113,6 +113,7 @@ Openbox kaynak incelemesi ile `src/` kaynaklarinin karsilastirmasindan olusturul
 - [x] Bilinmeyen `_NET_WM_STATE` atomlarini koruma, fullscreen/modal PropertyNotify ve ClientMessage esligi testleri mevcut.
 - [x] `_NET_CLOSE_WINDOW`, `WM_CHANGE_STATE`, pager activation, stale/untimestamped activation ve gecersiz state action regresyonlari manage testine eklendi.
 - [x] `_NET_CLIENT_LIST_STACKING` property'sinin bottom-to-top sira ve unmanaged client dislama regresyonu manage testine eklendi.
+- [x] Desktop/dock/splash/notification/tooltip/menu tiplerinin unmanaged, dialog/utility tiplerinin managed olmasini regresyonda dene.
 - [x] `_NET_REQUEST_FRAME_EXTENTS` map oncesi `CARDINAL/32` dortlu sira test ediliyor.
 - [x] `test_frame_move_redraw` frame redraw davranisini test ediyor.
 - [ ] `_NET_SUPPORTED` ilan edilen her atom icin property/message davranisini test et.

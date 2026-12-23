@@ -78,6 +78,7 @@ static int manage_is_unmanaged_type(WmCore *core, Window window) {
 
     Atom dock = wm_atom(core, "_NET_WM_WINDOW_TYPE_DOCK");
     Atom splash = wm_atom(core, "_NET_WM_WINDOW_TYPE_SPLASH");
+    Atom desktop = wm_atom(core, "_NET_WM_WINDOW_TYPE_DESKTOP");
     Atom notification = wm_atom(core, "_NET_WM_WINDOW_TYPE_NOTIFICATION");
     Atom tooltip = wm_atom(core, "_NET_WM_WINDOW_TYPE_TOOLTIP");
     Atom popup_menu = wm_atom(core, "_NET_WM_WINDOW_TYPE_POPUP_MENU");
@@ -104,6 +105,7 @@ static int manage_is_unmanaged_type(WmCore *core, Window window) {
             Atom *atoms = (Atom *)data;
             for (unsigned long i = 0; i < items; i++) {
                 if (atoms[i] == dock || atoms[i] == splash ||
+                    atoms[i] == desktop ||
                     atoms[i] == notification || atoms[i] == tooltip ||
                     atoms[i] == popup_menu || atoms[i] == dropdown_menu ||
                     atoms[i] == combo || atoms[i] == dnd ||

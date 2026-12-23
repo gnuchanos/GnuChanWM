@@ -477,6 +477,37 @@ int main(void) {
     wm_manage_module.event(&core, (XEvent *)&state_property);
     assert(!wm_frame_is_fullscreen(&core.frames[0]));
 
+    Atom unmanaged_types[] = {
+        wm_atom(&core, "_NET_WM_WINDOW_TYPE_DESKTOP"),
+        wm_atom(&core, "_NET_WM_WINDOW_TYPE_DOCK"),
+        wm_atom(&core, "_NET_WM_WINDOW_TYPE_SPLASH"),
+        wm_atom(&core, "_NET_WM_WINDOW_TYPE_NOTIFICATION"),
+        wm_atom(&core, "_NET_WM_WINDOW_TYPE_TOOLTIP"),
+        wm_atom(&core, "_NET_WM_WINDOW_TYPE_POPUP_MENU"),
+        wm_atom(&core, "_NET_WM_WINDOW_TYPE_DROPDOWN_MENU"),
+        wm_atom(&core, "_NET_WM_WINDOW_TYPE_COMBO"),
+        wm_atom(&core, "_NET_WM_WINDOW_TYPE_DND"),
+        wm_atom(&core, "_NET_WM_WINDOW_TYPE_MENU"),
+    };
+    Window unmanaged_clients[sizeof(unmanaged_types) / sizeof(unmanaged_types[0])];
+    for (size_t i = 0;
+         i < sizeof(unmanaged_types) / sizeof(unmanaged_types[0]); i++) {
+        unmanaged_clients[i] = XCreateSimpleWindow(
+            client_display, test_root, 5 + (int)i * 4, 5, 80, 60, 0, 0, 0);
+        XChangeProperty(client_display, unmanaged_clients[i],
+                        core.net_wm_window_type, XA_ATOM, 32,
+                        PropModeReplace,
+                        (unsigned char *)&unmanaged_types[i], 1);
+        XMapRequestEvent type_map = {0};
+        type_map.type = MapRequest;
+        type_map.display = wm_display;
+        type_map.parent = test_root;
+        type_map.window = unmanaged_clients[i];
+        wm_manage_module.event(&core, (XEvent *)&type_map);
+        assert(wm_frame_find(&core, unmanaged_clients[i]) == NULL);
+    }
+    XSync(client_display, False);
+
     XMapWindow(client_display, test_root);
     XMapWindow(client_display, frame_a);
     XMapWindow(client_display, client_a);
@@ -486,6 +517,13 @@ int main(void) {
     XMapWindow(client_display, client_c);
     XMapWindow(client_display, external);
     XSync(client_display, False);
+    for (size_t i = 0;
+         i < sizeof(unmanaged_types) / sizeof(unmanaged_types[0]); i++) {
+        XWindowAttributes type_attributes;
+        assert(XGetWindowAttributes(wm_display, unmanaged_clients[i],
+                                    &type_attributes));
+        assert(type_attributes.map_state == IsViewable);
+    }
 
     while (XPending(wm_display)) {
         XEvent map_event;
@@ -1133,6 +1171,30 @@ int main(void) {
     XSync(restarted_wm_display, False);
     assert(core.frame_count == 0);
     XDestroyWindow(client_display, startup_root);
+
+    Atom managed_types[] = {
+        wm_atom(&core, "_NET_WM_WINDOW_TYPE_DIALOG"),
+        wm_atom(&core, "_NET_WM_WINDOW_TYPE_UTILITY"),
+    };
+    for (size_t i = 0; i < sizeof(managed_types) / sizeof(managed_types[0]); i++) {
+        Window typed_client = XCreateSimpleWindow(
+            client_display, test_root, 80 + (int)i * 140, 100,
+            100, 80, 0, 0, 0);
+        XChangeProperty(client_display, typed_client,
+                        core.net_wm_window_type, XA_ATOM, 32,
+                        PropModeReplace, (unsigned char *)&managed_types[i], 1);
+        XSync(client_display, False);
+        XMapRequestEvent type_map = {0};
+        type_map.type = MapRequest;
+        type_map.display = restarted_wm_display;
+        type_map.parent = test_root;
+        type_map.window = typed_client;
+        wm_manage_module.event(&core, (XEvent *)&type_map);
+        WmFrame *typed_frame = wm_frame_find(&core, typed_client);
+        assert(typed_frame != NULL);
+        wm_frame_destroy(&core, typed_frame, 0);
+        XSync(restarted_wm_display, False);
+    }
 
     while (XPending(client_display)) {
         XEvent pending_event;

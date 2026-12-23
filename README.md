@@ -77,6 +77,13 @@ Xvfb servers. It also checks the build script's Python syntax and runs
 `git diff --check`. The interactive Wine acceptance matrix remains a separate
 session test.
 
+Collect a privacy-conscious diagnostic summary after a run:
+
+    bash src/tests/collect_debug_report.sh "PASS/FAIL details" [wm-log] [binary]
+
+The report prints platform/build metadata and counts selected WM log messages;
+it does not print the log contents or its path.
+
 ## Dependencies
 
 The makefile probes for these headers and installs the matching package when one
