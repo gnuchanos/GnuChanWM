@@ -1030,6 +1030,10 @@ static void add_autostart_from_list(const Script *script, WmConfig *config,
         if (!text[0]) {
             continue;
         }
+        /* Older configurations started the screenshot daemon without arguments. */
+        if (strcmp(text, "GnuChanScreenShoot") == 0) {
+            copy_text(text, sizeof(text), "GnuChanScreenShoot --daemon");
+        }
         copy_text(config->autostart[config->autostart_count],
                   WM_CONFIG_TEXT_LENGTH, text);
         config->autostart_count++;

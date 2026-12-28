@@ -25,7 +25,7 @@ int main(int argc, char **argv) {
         }
     }
     for (int i = 0; i < config.autostart_count; i++) {
-        if (strcmp(config.autostart[i], "GnuChanScreenShoot") == 0) {
+        if (strcmp(config.autostart[i], "GnuChanScreenShoot --daemon") == 0) {
             found_daemon = 1;
         }
     }
