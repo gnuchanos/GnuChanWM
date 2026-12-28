@@ -1264,13 +1264,16 @@ char *wm_config_path(char *buffer, unsigned int size) {
     }
     const char *xdg = getenv("XDG_CONFIG_HOME");
     const char *home = getenv("HOME");
-    if (xdg && xdg[0]) {
-        snprintf(buffer, size, "%s/GnuChanWM/GnuChanWM.conf", xdg);
-    } else if (home && home[0]) {
-        snprintf(buffer, size, "%s/.config/GnuChanWM/GnuChanWM.conf", home);
+    int length;
+    if (xdg && xdg[0] == '/') {
+        length = snprintf(buffer, size, "%s/GnuChanWM/GnuChanWM.conf", xdg);
+    } else if (home && home[0] == '/') {
+        length = snprintf(buffer, size, "%s/.config/GnuChanWM/GnuChanWM.conf", home);
     } else {
         buffer[0] = '\0';
+        return buffer;
     }
+    if (length < 0 || (unsigned int)length >= size) buffer[0] = '\0';
     return buffer;
 }
 

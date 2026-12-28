@@ -19,6 +19,9 @@
  * Configuration text is parsed as data and is never executed.
  */
 #include <ctype.h>
+#include <errno.h>
+#include <limits.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -42,6 +45,7 @@ typedef enum TokenKind {
 typedef struct Parser {
     const char *cursor;
     TokenKind kind;
+    unsigned int value_depth;
     char text[WM_CONFIG_TEXT_LENGTH];
 } Parser;
 
@@ -245,6 +249,7 @@ static int parse_list(Parser *parser, WmValue *value) {
             capacity = grown;
         }
         if (parse_value(parser, &value->items[value->item_count]) != 0) {
+            free_value(&value->items[value->item_count]);
             return -1;
         }
         value->item_count++;
@@ -299,7 +304,7 @@ static int parse_call_value(Parser *parser, WmValue *value) {
     return 0;
 }
 
-static int parse_value(Parser *parser, WmValue *value) {
+static int parse_value_inner(Parser *parser, WmValue *value) {
     memset(value, 0, sizeof(*value));
 
     if (parser->kind == TOKEN_STRING) {
@@ -311,12 +316,17 @@ static int parse_value(Parser *parser, WmValue *value) {
 
     if (parser->kind == TOKEN_NUMBER) {
         value->kind = WM_VALUE_NUMBER;
-        value->number = atoi(parser->text);
+        errno = 0;
+        long integer_value = strtol(parser->text, NULL, 10);
+        if (errno == ERANGE || integer_value > INT_MAX) value->number = INT_MAX;
+        else if (integer_value < INT_MIN) value->number = INT_MIN;
+        else value->number = (int)integer_value;
         /* The same token kept whole, so a float survives as the fraction it
            was written as. `number` truncates at the dot; a caller that wants
            the fraction — a compositor effect's opacity=0.5 — reads this
            instead. */
         value->real = strtod(parser->text, NULL);
+        if (!isfinite(value->real)) value->real = value->number;
         parser_advance(parser);
         return 0;
     }
@@ -340,6 +350,17 @@ static int parse_value(Parser *parser, WmValue *value) {
 
     parser_error(parser, "a value is missing");
     return -1;
+}
+
+static int parse_value(Parser *parser, WmValue *value) {
+    if (++parser->value_depth > 64) {
+        parser->value_depth--;
+        parser_error(parser, "values are nested too deeply");
+        return -1;
+    }
+    int result = parse_value_inner(parser, value);
+    parser->value_depth--;
+    return result;
 }
 
 /* --- statements ----------------------------------------------------------- */
@@ -429,6 +450,7 @@ static int parse_call_body(Parser *parser, WmStatement *statement) {
             return -1;
         }
         if (parse_argument(parser, &statement->args[statement->arg_count]) != 0) {
+            free_value(&statement->args[statement->arg_count].value);
             return -1;
         }
         statement->arg_count++;
@@ -530,6 +552,10 @@ int wm_config_parse_text(const char *text, WmStatement **out, int *out_count) {
                desktop worth switching to. The whole read fails, the caller
                keeps the config it had, and the error above names what could
                not be read. */
+            free_value(&statements[count].value);
+            for (int i = 0; i < WM_CONFIG_MAX_ARGS; ++i) {
+                free_value(&statements[count].args[i].value);
+            }
             wm_config_statements_free(statements, count);
             return -1;
         }
@@ -550,6 +576,8 @@ int wm_config_parse_file(const char *path, WmStatement **out, int *out_count) {
     if (!path || !out || !out_count) {
         return -1;
     }
+    *out = NULL;
+    *out_count = 0;
     FILE *file = fopen(path, "rb");
     if (!file) {
         return -1;
@@ -559,7 +587,7 @@ int wm_config_parse_file(const char *path, WmStatement **out, int *out_count) {
         return -1;
     }
     long length = ftell(file);
-    if (length < 0) {
+    if (length < 0 || length > 4 * 1024 * 1024) {
         fclose(file);
         return -1;
     }
@@ -571,8 +599,13 @@ int wm_config_parse_file(const char *path, WmStatement **out, int *out_count) {
         return -1;
     }
     size_t read = fread(text, 1, (size_t)length, file);
+    int read_error = ferror(file);
     text[read] = '\0';
     fclose(file);
+    if (read != (size_t)length || read_error) {
+        free(text);
+        return -1;
+    }
 
     int result = wm_config_parse_text(text, out, out_count);
     free(text);

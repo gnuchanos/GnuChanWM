@@ -1045,9 +1045,9 @@ static void bar_draw_horizontal(WmCore *core, const WmBar *bar, Window window,
     static char layout_cells[WM_CONFIG_MAX_WIDGETS][WM_WORKSPACE_MAX]
                             [WM_LAYOUT_CELL_LENGTH];
     static int layout_numbers[WM_CONFIG_MAX_WIDGETS][WM_WORKSPACE_MAX];
-    int layout_cell_count[WM_CONFIG_MAX_WIDGETS];
-    XftFont *fonts[WM_CONFIG_MAX_WIDGETS];
-    int widths[WM_CONFIG_MAX_WIDGETS];
+    int layout_cell_count[WM_CONFIG_MAX_WIDGETS] = {0};
+    XftFont *fonts[WM_CONFIG_MAX_WIDGETS] = {0};
+    int widths[WM_CONFIG_MAX_WIDGETS] = {0};
     int flexible_count = 0;
     int needed = 0;
 
@@ -1243,9 +1243,9 @@ static void bar_draw_vertical(WmCore *core, const WmBar *bar, Window window,
     static char layout_cells[WM_CONFIG_MAX_WIDGETS][WM_WORKSPACE_MAX]
                             [WM_LAYOUT_CELL_LENGTH];
     static int layout_numbers[WM_CONFIG_MAX_WIDGETS][WM_WORKSPACE_MAX];
-    int layout_cell_count[WM_CONFIG_MAX_WIDGETS];
-    XftFont *fonts[WM_CONFIG_MAX_WIDGETS];
-    int extents[WM_CONFIG_MAX_WIDGETS];
+    int layout_cell_count[WM_CONFIG_MAX_WIDGETS] = {0};
+    XftFont *fonts[WM_CONFIG_MAX_WIDGETS] = {0};
+    int extents[WM_CONFIG_MAX_WIDGETS] = {0};
     int flexible_count = 0;
     int needed = 0;
 

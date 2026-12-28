@@ -459,6 +459,7 @@ static char *read_whole_file(const char *path, size_t *length_out) {
     char *text = malloc(capacity);
     if (!text) {
         fclose(file);
+        errno = ENOMEM;
         return NULL;
     }
 
@@ -469,6 +470,7 @@ static char *read_whole_file(const char *path, size_t *length_out) {
             if (!bigger) {
                 free(text);
                 fclose(file);
+                errno = ENOMEM;
                 return NULL;
             }
             text = bigger;
@@ -476,7 +478,13 @@ static char *read_whole_file(const char *path, size_t *length_out) {
         }
         size_t got = fread(text + length, 1, capacity - length - 1, file);
         length += got;
-        if (got == 0) {
+        if (ferror(file)) {
+            free(text);
+            fclose(file);
+            errno = EIO;
+            return NULL;
+        }
+        if (got == 0 || feof(file)) {
             break;
         }
     }
@@ -495,6 +503,7 @@ static char *gtk_settings_keep_user_lines(const char *text,
     size_t capacity = strlen(text) + 1;
     char *kept = malloc(capacity);
     if (!kept) {
+        errno = ENOMEM;
         return NULL;
     }
 
@@ -540,9 +549,17 @@ static void write_gtk_settings(const char *home, const char *version,
     snprintf(path, sizeof(path), "%s/settings.ini", directory);
 
     size_t user_length = 0;
+    errno = 0;
     char *whole = read_whole_file(path, NULL);
+    if (!whole && errno != 0 && errno != ENOENT) {
+        return;
+    }
     char *kept = whole ? gtk_settings_keep_user_lines(whole, &user_length)
                        : NULL;
+    if (whole && !kept) {
+        free(whole);
+        return;
+    }
     free(whole);
     if (!kept) {
         kept = calloc(1, 1);

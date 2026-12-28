@@ -402,6 +402,17 @@ void wm_focus_activate(WmCore *core, WmFrame *frame) {
         XSync(core->display, False);
     }
 
+    /* Raising a window can generate EnterNotify under a stationary pointer.
+       Such crossings must not undo an explicit keyboard/dock activation. */
+    Window root_return, child_return;
+    int rx, ry, wx, wy;
+    unsigned int mask;
+    if (XQueryPointer(core->display, core->root, &root_return, &child_return,
+                      &rx, &ry, &wx, &wy, &mask)) {
+        core->focus_crossing_guard = 1;
+        core->focus_guard_x = rx;
+        core->focus_guard_y = ry;
+    }
     wm_frame_raise(core, frame);
     wm_focus_set(core, frame->client);
 }
@@ -458,6 +469,12 @@ static void focus_tick(WmCore *core) {
 static void focus_event(WmCore *core, XEvent *event) {
     switch (event->type) {
     case EnterNotify: {
+        if (core->focus_crossing_guard) {
+            if (event->xcrossing.x_root == core->focus_guard_x &&
+                event->xcrossing.y_root == core->focus_guard_y)
+                break;
+            core->focus_crossing_guard = 0;
+        }
         /* Focus follows the pointer, but only on a real crossing into the
            window. NotifyInferior means the pointer moved inside the window's
            own descendants, not into the window itself — refocusing there makes

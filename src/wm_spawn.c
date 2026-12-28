@@ -21,6 +21,7 @@
  */
 #include <dirent.h>
 #include <errno.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -49,7 +50,11 @@
  * a program by its exit status): a blanket reap would take those children out
  * from under their own waitpid and read one of them as "failed to run". */
 #define WM_SPAWN_MAX_CHILDREN 64
-static pid_t *spawn_children = NULL;
+typedef struct {
+    pid_t pid;
+    char  program[64];   /* what was started, so a death can be named */
+} SpawnChild;
+static SpawnChild *spawn_children = NULL;
 static size_t spawn_child_count = 0;
 static size_t spawn_child_capacity = 0;
 
@@ -70,7 +75,7 @@ static int reserve_child_slot(void) {
         return -1;
     }
 
-    pid_t *grown = realloc(spawn_children, next * sizeof(*spawn_children));
+    SpawnChild *grown = realloc(spawn_children, next * sizeof(*spawn_children));
     if (!grown) {
         perror("gnuchanwm: child table");
         return -1;
@@ -193,22 +198,45 @@ int wm_spawn(const char *program, char *const argv[]) {
         return -1;
     }
     if (pid == 0) {
-        /* In the child. A new session detaches the program from the WM's
+        /* In the child. Nothing of the manager's signal state is kept: an
+           ignored SIGPIPE or a handler installed for the WM would otherwise
+           be inherited by every program the session starts, which is
+           behaviour the program never asked for. */
+        sigset_t no_signals;
+        sigemptyset(&no_signals);
+        sigprocmask(SIG_SETMASK, &no_signals, NULL);
+        for (int signum = 1; signum < NSIG; signum++) {
+            signal(signum, SIG_DFL);
+        }
+        /* A new session detaches the program from the WM's
            terminal — the WM has none — and from the WM's process group, so
            Ctrl+C in the spawned program cannot reach the WM. */
         if (setsid() < 0) {
-            perror("gnuchanwm: setsid");
             _exit(127);
         }
         execvp(program, argv);
-        /* execvp only returns on failure. */
-        perror("gnuchanwm: exec");
+        /* execvp only returns on failure. The message names the program:
+           the old one said only "exec: No such file or directory", which in
+           a log of a session that starts a dozen programs names nothing. */
+        int saved_errno = errno;
+        char message[512];
+        int length = snprintf(message, sizeof(message),
+                              "gnuchanwm: cannot run '%s': %s\n",
+                              program, strerror(saved_errno));
+        if (length > 0) {
+            size_t written = (size_t)length < sizeof(message)
+                                 ? (size_t)length : sizeof(message) - 1;
+            ssize_t ignored = write(STDERR_FILENO, message, written);
+            (void)ignored;
+        }
         _exit(127);
     }
 
     /* In the parent. The reserved slot ensures every started child remains
        tracked until it has been collected. */
-    spawn_children[spawn_child_count++] = pid;
+    SpawnChild *child = &spawn_children[spawn_child_count++];
+    child->pid = pid;
+    snprintf(child->program, sizeof(child->program), "%s", program);
     return 0;
 }
 
@@ -218,10 +246,20 @@ int wm_spawn(const char *program, char *const argv[]) {
 void wm_spawn_reap(void) {
     size_t kept = 0;
     for (size_t i = 0; i < spawn_child_count; i++) {
-        pid_t pid = spawn_children[i];
+        pid_t pid = spawn_children[i].pid;
         int status = 0;
         pid_t done = waitpid(pid, &status, WNOHANG);
         if (done == pid) {
+            /* A child killed by a signal is the shape a crash takes, and it is
+               the one thing worth saying in the log: the program's name is the
+               only clue a person gets about which shortcut died. */
+            if (WIFSIGNALED(status)) {
+                int signum = WTERMSIG(status);
+                fprintf(stderr,
+                        "gnuchanwm: '%s' (pid %ld) was killed by signal %d (%s)\n",
+                        spawn_children[i].program, (long)pid, signum,
+                        strsignal(signum));
+            }
             continue;
         }
         if (done < 0 && errno == ECHILD) {
@@ -230,7 +268,7 @@ void wm_spawn_reap(void) {
         }
         /* Still running, interrupted, or a transient/unexpected wait error:
            retain it so a later pass can still reap it. */
-        spawn_children[kept++] = pid;
+        spawn_children[kept++] = spawn_children[i];
     }
     spawn_child_count = kept;
 }

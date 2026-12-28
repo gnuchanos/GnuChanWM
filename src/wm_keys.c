@@ -473,6 +473,95 @@ static void add_workspace_binding(int workspace, unsigned int modifiers,
 
 /* --- grabbing -------------------------------------------------------------- */
 
+/* The modifier masks of the keys that lock something: Caps Lock, Num Lock and
+   Scroll Lock as this keyboard maps them. They are read from the server rather
+   than assumed, because Num Lock is not the same mask on every machine, and a
+   binding grabbed without one of them stops answering while that key is on.
+   That is the "sometimes the shortcut does nothing" a person sees after
+   touching Scroll Lock. */
+static unsigned int lock_masks[8];
+static int lock_mask_count = 0;
+
+static int lock_mask_known(unsigned int mask) {
+    for (int i = 0; i < lock_mask_count; i++) {
+        if (lock_masks[i] == mask) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void read_lock_masks(Display *display) {
+    lock_mask_count = 0;
+    XModifierKeymap *map = XGetModifierMapping(display);
+    if (!map || map->max_keypermod <= 0) {
+        if (map) {
+            XFreeModifiermap(map);
+        }
+        return;
+    }
+    KeyCode locks[] = {
+        XKeysymToKeycode(display, XK_Caps_Lock),
+        XKeysymToKeycode(display, XK_Num_Lock),
+        XKeysymToKeycode(display, XK_Scroll_Lock),
+    };
+    for (size_t l = 0; l < sizeof(locks) / sizeof(locks[0]); l++) {
+        if (locks[l] == 0) {
+            continue;
+        }
+        for (int i = 0; i < map->max_keypermod * 8; i++) {
+            if (map->modifiermap[i] != locks[l]) {
+                continue;
+            }
+            unsigned int mask = 1u << (i / map->max_keypermod);
+            /* Shift and Control are never locks; a key that shares their
+               row is not a lock either. */
+            if (mask == ShiftMask || mask == ControlMask ||
+                mask == 0 || lock_mask_known(mask)) {
+                continue;
+            }
+            if (lock_mask_count <
+                (int)(sizeof(lock_masks) / sizeof(lock_masks[0]))) {
+                lock_masks[lock_mask_count++] = mask;
+            }
+        }
+    }
+    XFreeModifiermap(map);
+}
+
+/* The lock part of a combination, one bit per lock key. Grabbing every
+   combination is what makes a binding answer Caps Lock and Num Lock and
+   Scroll Lock being on at once. */
+static unsigned int lock_combination(unsigned int bits) {
+    unsigned int mask = 0;
+    for (int i = 0; i < lock_mask_count; i++) {
+        if (bits & (1u << i)) {
+            mask |= lock_masks[i];
+        }
+    }
+    return mask;
+}
+
+static unsigned int lock_combination_count(void) {
+    return 1u << lock_mask_count;
+}
+
+/* A grab that another client already owns fails with BadAccess, asynchronously.
+   The error is caught here so the binding can be named in the log instead of
+   silently doing nothing. */
+static XErrorHandler previous_grab_error_handler = NULL;
+static int grab_was_denied = 0;
+
+static int grab_error_handler(Display *display, XErrorEvent *event) {
+    if (event->error_code == BadAccess) {
+        grab_was_denied = 1;
+        return 0;
+    }
+    return previous_grab_error_handler
+               ? previous_grab_error_handler(display, event)
+               : 0;
+}
+
 /* Grab every binding on the root. A grab that fails because another client
    already owns the key is reported by the X error handler and then skipped by
    X: one key that cannot be bound must not stop the rest. */
@@ -507,40 +596,62 @@ static int keys_init(WmCore *core) {
                               WORKSPACE_MOVE_ACTIONS);
     }
 
+    read_lock_masks(core->display);
+    previous_grab_error_handler = XSetErrorHandler(grab_error_handler);
     for (int i = 0; i < binding_count; i++) {
         KeyCode code = XKeysymToKeycode(core->display, bindings[i].keysym);
         if (code == 0) {
             continue;
         }
         /* The combination is grabbed with every lock modifier added on top,
-           so CapsLock or NumLock being on does not stop the binding. */
-        unsigned int combos[] = {
-            bindings[i].modifiers,
-            bindings[i].modifiers | LockMask,
-            bindings[i].modifiers | Mod2Mask,
-            bindings[i].modifiers | LockMask | Mod2Mask,
-        };
-        for (unsigned int j = 0; j < sizeof(combos) / sizeof(combos[0]); j++) {
-            XGrabKey(core->display, code, combos[j], core->root, True,
-                     GrabModeAsync, GrabModeAsync);
+           so Caps Lock, Num Lock or Scroll Lock being on does not stop the
+           binding. */
+        grab_was_denied = 0;
+        for (unsigned int bits = 0; bits < lock_combination_count(); bits++) {
+            XGrabKey(core->display, code,
+                     bindings[i].modifiers | lock_combination(bits),
+                     core->root, True, GrabModeAsync, GrabModeAsync);
+        }
+        /* XSync makes the asynchronous errors arrive now, while the answer is
+           still this binding's. */
+        XSync(core->display, False);
+        if (grab_was_denied) {
+            const char *name = XKeysymToString(bindings[i].keysym);
+            fprintf(stderr,
+                    "gnuchanwm: key '%s' is already grabbed by another "
+                    "program; the binding will not answer\n",
+                    name ? name : "?");
         }
     }
+    XSetErrorHandler(previous_grab_error_handler);
     XSync(core->display, False);
     fprintf(stderr, "gnuchanwm: %d key binding(s) registered\n", binding_count);
     return 0;
 }
 
-/* The key currently held down, as the pair its grab was made with, so a key
-   that is held and repeating is not acted on again.
- *
- * Holding a key makes the server send a stream of press AND release events —
- * auto-repeat is a press and a release, over and over — and without this the
- * action would fire on every one. That is what left twenty screen savers on
- * the screen: Alt+S held for a moment started one on each repeat. A binding
- * is therefore acted on once, on the press that is NOT an auto-repeat, and
- * not again until the key is let go. */
-static KeySym held_keysym = NoSymbol;
+/* The key currently held down, by keycode, so an auto-repeat is not acted on
+   again and a lost release does not silence the key for ever. */
+static KeyCode held_keycode = 0;
 static unsigned int held_modifiers = 0;
+
+/* Whether a key is physically down right now, straight from the server. A
+   repeat is a press of a key that is still down, so this tells a repeat from a
+   fresh press without guessing from the event queue. */
+static int key_is_down(Display *display, KeyCode keycode) {
+    char keys[32];
+    XQueryKeymap(display, keys);
+    return (keys[keycode / 8] & (1 << (keycode % 8))) != 0;
+}
+
+/* The state with every lock modifier taken out, so a binding matches whatever
+   Caps Lock, Num Lock or Scroll Lock happened to be doing. */
+static unsigned int state_without_locks(unsigned int state) {
+    state &= ~LockMask;
+    for (int i = 0; i < lock_mask_count; i++) {
+        state &= ~lock_masks[i];
+    }
+    return state;
+}
 
 /* The binding a pressed key names, or NULL. The lock modifiers are masked off
    because the grab was taken with them included. The whole binding is returned
@@ -548,7 +659,7 @@ static unsigned int held_modifiers = 0;
    the binding was written with. */
 static const KeyBinding *keys_lookup(WmCore *core, XKeyEvent *event) {
     KeySym keysym = XLookupKeysym(event, 0);
-    unsigned int state = event->state & ~(LockMask | Mod2Mask);
+    unsigned int state = state_without_locks(event->state);
     for (int i = 0; i < binding_count; i++) {
         if (bindings[i].keysym == keysym && bindings[i].modifiers == state) {
             return &bindings[i];
@@ -560,23 +671,14 @@ static const KeyBinding *keys_lookup(WmCore *core, XKeyEvent *event) {
 
 static void keys_event(WmCore *core, XEvent *event) {
     if (event->type == KeyRelease) {
-        /* A real release lets the key be used again; the release that is half
-           of an auto-repeat does not, which is what keeps a held key from
-           firing repeatedly. Between the press and a release that follows it
-           within a few milliseconds there is a KeyPress already queued behind
-           it — that is how X reports a repeat — and that is the release to
-           ignore. */
-        if (XPending(core->display) > 0) {
-            XEvent next;
-            XPeekEvent(core->display, &next);
-            if (next.type == KeyPress &&
-                next.xkey.time == event->xkey.time) {
-                return;   /* the release half of an auto-repeat */
-            }
-        }
-        KeySym keysym = XLookupKeysym(&event->xkey, 0);
-        if (keysym == held_keysym) {
-            held_keysym = NoSymbol;
+        /* A release is the hand's (with detectable auto-repeat the server sends
+           none for a repeat), but a repeat's release can still arrive on a
+           server without it. The key being up is what makes it final, and
+           clearing there is what lets the next press act even when an earlier
+           release was taken by a program that grabbed the keyboard. */
+        if (held_keycode && event->xkey.keycode == held_keycode &&
+            !key_is_down(core->display, held_keycode)) {
+            held_keycode = 0;
             held_modifiers = 0;
         }
         return;
@@ -592,12 +694,12 @@ static void keys_event(WmCore *core, XEvent *event) {
     }
 
     /* The first press acts; a repeat of the same held key does not. */
-    KeySym keysym = binding->keysym;
-    unsigned int state = event->xkey.state & ~(LockMask | Mod2Mask);
-    if (keysym == held_keysym && state == held_modifiers) {
+    unsigned int state = state_without_locks(event->xkey.state);
+    if (event->xkey.keycode == held_keycode && state == held_modifiers &&
+        key_is_down(core->display, event->xkey.keycode)) {
         return;
     }
-    held_keysym = keysym;
+    held_keycode = event->xkey.keycode;
     held_modifiers = state;
     binding->action(core, binding->command);
 }
@@ -608,14 +710,10 @@ static void keys_cleanup(WmCore *core) {
         if (code == 0) {
             continue;
         }
-        unsigned int combos[] = {
-            bindings[i].modifiers,
-            bindings[i].modifiers | LockMask,
-            bindings[i].modifiers | Mod2Mask,
-            bindings[i].modifiers | LockMask | Mod2Mask,
-        };
-        for (unsigned int j = 0; j < sizeof(combos) / sizeof(combos[0]); j++) {
-            XUngrabKey(core->display, code, combos[j], core->root);
+        for (unsigned int bits = 0; bits < lock_combination_count(); bits++) {
+            XUngrabKey(core->display, code,
+                       bindings[i].modifiers | lock_combination(bits),
+                       core->root);
         }
     }
     XSync(core->display, False);

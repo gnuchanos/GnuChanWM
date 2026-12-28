@@ -57,16 +57,21 @@ static void core_ensure_session_bus(void) {
 
     char path[512];
     const char *runtime = getenv("XDG_RUNTIME_DIR");
-    if (runtime != NULL && runtime[0] != '\0') {
-        snprintf(path, sizeof(path), "%s/bus", runtime);
+    int path_length;
+    if (runtime != NULL && runtime[0] == '/') {
+        path_length = snprintf(path, sizeof(path), "%s/bus", runtime);
     } else {
-        snprintf(path, sizeof(path), "/run/user/%u/bus", (unsigned)getuid());
+        path_length = snprintf(path, sizeof(path), "/run/user/%u/bus",
+                               (unsigned)getuid());
     }
+    if (path_length < 0 || (size_t)path_length >= sizeof(path)) return;
 
     struct stat info;
-    if (stat(path, &info) == 0 && S_ISSOCK(info.st_mode)) {
+    if (stat(path, &info) == 0 && S_ISSOCK(info.st_mode) &&
+        info.st_uid == getuid()) {
         char address[600];
-        snprintf(address, sizeof(address), "unix:path=%s", path);
+        int address_length = snprintf(address, sizeof(address), "unix:path=%s", path);
+        if (address_length < 0 || (size_t)address_length >= sizeof(address)) return;
         setenv("DBUS_SESSION_BUS_ADDRESS", address, 1);
         fprintf(stderr, "gnuchanwm: session bus at %s\n", address);
         return;
@@ -913,11 +918,17 @@ int wm_core_init(WmCore *core) {
 int wm_core_start(WmCore *core) {
     for (int i = 0; i < core->modules.count; i++) {
         const WmModule *module = core->modules.items[i];
+        /* Include the module whose init is being attempted: it may have made
+           partial resources before reporting failure, and its cleanup owns
+           releasing those alongside the modules that already started. */
+        core->initialized_module_count = i + 1;
         if (module->init && module->init(core) != 0) {
             fprintf(stderr, "gnuchanwm: module '%s' failed to start\n", module->name);
             return -1;
         }
     }
+    core_publish_client_list(core);
+    core_publish_client_list_stacking(core);
     fprintf(stderr, "gnuchanwm: running with %d module(s)\n", core->modules.count);
     return 0;
 }
@@ -1154,7 +1165,7 @@ void wm_core_run(WmCore *core) {
 }
 
 void wm_core_shutdown(WmCore *core) {
-    for (int i = core->modules.count - 1; i >= 0; i--) {
+    for (int i = core->initialized_module_count - 1; i >= 0; i--) {
         const WmModule *module = core->modules.items[i];
         if (module->cleanup) {
             module->cleanup(core);

@@ -14,6 +14,7 @@
  * when something goes wrong the log is the only record, and the log is what a
  * terminal is opened to show.
  */
+#include "gnuchan_crash_notify.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
@@ -248,6 +249,7 @@ static void show_failure(void) {
 }
 
 int main(int argc, char **argv) {
+    (void)gnuchan_crash_notify_install("GnuChanWM");
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--version") == 0) {
             printf("GnuChanWM %s\n", GNUCHANWM_VERSION);
